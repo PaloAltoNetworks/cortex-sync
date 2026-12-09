@@ -1,0 +1,34 @@
+# Copy to cortex-sync.ini and edit. cortex-sync.ini is git-ignored.
+
+[credentials]
+# JSON file: {"api_key_id": "...", "api_key": "...", "auth_mode": "standard"}
+# Prefer the environment variables CORTEX_SYNC_API_KEY_ID, CORTEX_SYNC_API_KEY and
+# CORTEX_SYNC_AUTH_MODE in CI. They take precedence over this file.
+credentials_file = /path/to/api_key.json
+
+# One tenant is enough: with a single [instance:<name>] section, every command uses it and
+# --instance is not needed.
+[instance:prod]
+xsiam_url = https://my-prod-tenant.xdr.us.paloaltonetworks.com
+# Optional: full Public API URL. Default is the xsiam_url host with "api-" in front.
+# api_url = https://api-my-prod-tenant.xdr.us.paloaltonetworks.com
+# Optional: allow http URLs. Use http only for local testing. TLS certificates are always verified.
+# allow_insecure = false
+
+# Optional second tenant. Once two instances are defined, every command must choose one with
+# -i/--instance or CORTEX_SYNC_INSTANCE.
+# [instance:dev]
+# xsiam_url = https://my-dev-tenant.xdr.us.paloaltonetworks.com
+
+[content]
+# Optional. Each content type has its own folder under content/. Relative paths are resolved against the
+# directory of this file. Default: ./content/correlations
+correlations_dir = ./content/correlations
+
+[sync]
+# Optional. Rules per write call (push; verify later). 1-100, default 10.
+# The environment variable CORTEX_SYNC_BATCH_SIZE wins over this value.
+batch_size = 10
+# Optional. API calls running at the same time (pull reads pages, push sends batches). 1-32, default 5.
+# Lower it if the tenant answers HTTP 429 (rate limited) often. CORTEX_SYNC_MAX_WORKERS wins over this value.
+max_workers = 5

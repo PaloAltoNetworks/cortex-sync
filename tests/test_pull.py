@@ -1,0 +1,771 @@
+# Copyright 2026 Palo Alto Networks, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for ``correlations pull``: paging, the count check, --init, --update, the YAML format and the versions file.
+
+The tenant is a fake page reader (the network edge); everything else is the real code on a temp folder.
+"""
+
+import logging
+import re
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from cortex_sync.__main__ import main
+from cortex_sync.common.exceptions import ApiError, ContentError
+from cortex_sync.content.correlations import commands
+from cortex_sync.content.correlations.commands import get_correlations
+from cortex_sync.content.correlations.files import (
+    VERSIONS_FILE,
+    load_local_rules,
+    load_versions,
+    parse_rule_text,
+    rule_hash,
+    to_yaml,
+)
+from cortex_sync.content.correlations.remote import PAGE_SIZE, get_remote_correlations
+from cortex_sync.core.cortex_api import client as client_module
+from cortex_sync.core.cortex_api import endpoints
+
+type Rule = dict[str, Any]
+
+
+def _rule(global_rule_id: str | None, **overrides: Any) -> Rule:  # noqa: ANN401
+    rule: Rule = {
+        "rule_id": 1000 + len(str(global_rule_id)),
+        "global_rule_id": global_rule_id,
+        "name": f"Rule {global_rule_id}",
+        "severity": "SEV_040_HIGH",
+        "xql_query": "dataset = xdr_data\n| filter event_type = 1\n| fields actor_process_image_name\n",
+        "is_enabled": True,
+        "description": None,
+        "alert_fields": {"zeta": "z", "alpha": "a"},
+        "mitre_defs": {"TA0006 - Credential Access": ["T1556 - Modify Authentication Process"]},
+        "dataset": "alerts",
+    }
+    rule.update(overrides)
+    return rule
+
+
+class FakeTenant:
+    """Answers get_correlations_page from a list of rules, the way the server pages them."""
+
+    def __init__(self, rules: list[Rule], *, fail_on_call: int | None = None) -> None:
+        self.rules = rules
+        self.calls: list[tuple[int, int]] = []
+        self._fail_on_call = fail_on_call
+        self.before_page: Callable[[int], None] | None = None
+
+    def get_correlations_page(self, search_from: int, search_to: int) -> list[Rule]:
+        assert 0 < search_to - search_from <= PAGE_SIZE
+        self.calls.append((search_from, search_to))
+        if self._fail_on_call is not None and len(self.calls) == self._fail_on_call:
+            raise ApiError("boom", endpoint=endpoints.CORRELATIONS_GET, status_code=500)
+        if self.before_page is not None:
+            self.before_page(len(self.calls))
+        return [dict(rule) for rule in self.rules[search_from:search_to]]
+
+
+def _snapshot(directory: Path) -> dict[str, tuple[str, int]]:
+    """Every file under ``directory`` with its content and mtime, to prove nothing changed."""
+    return {
+        str(path.relative_to(directory)): (path.read_text(encoding="utf-8"), path.stat().st_mtime_ns)
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _yaml_names(directory: Path) -> list[str]:
+    return sorted(path.name for path in directory.glob("*.yaml"))
+
+
+# --- reading from the tenant ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("count", "expected_calls"),
+    [(0, 1), (1, 1), (99, 1), (100, 2), (101, 2), (250, 3), (2345, 24)],
+)
+def test_reads_every_page_until_a_short_one(count: int, expected_calls: int) -> None:
+    tenant = FakeTenant([_rule(f"r{i}") for i in range(count)])
+
+    rules = get_remote_correlations(tenant)
+
+    assert [r["global_rule_id"] for r in rules] == [f"r{i}" for i in range(count)]
+    assert tenant.calls == [(i * PAGE_SIZE, (i + 1) * PAGE_SIZE) for i in range(expected_calls)]
+
+
+def test_rule_without_global_rule_id_is_skipped_with_warning(caplog: pytest.LogCaptureFixture) -> None:
+    tenant = FakeTenant([_rule("a"), _rule(None, name="Legacy rule"), _rule("b")])
+
+    with caplog.at_level(logging.WARNING):
+        rules = get_remote_correlations(tenant)
+
+    assert [r["global_rule_id"] for r in rules] == ["a", "b"]
+    assert "Legacy rule" in caplog.text
+
+
+def test_duplicate_read_is_retried_once_then_succeeds(caplog: pytest.LogCaptureFixture) -> None:
+    rules = [_rule(f"r{i}") for i in range(150)]
+    tenant = FakeTenant(rules)
+
+    def shift_once(call: int) -> None:
+        # r120 is edited after page 1 is read and moves to the top (newest first). Everything shifts down by one:
+        # page 2 shows r99 again and r120 is never seen.
+        if call == 2:
+            tenant.rules = [rules[120], *rules[:120], *rules[121:]]
+        if call == 3:
+            tenant.rules = rules
+
+    tenant.before_page = shift_once
+
+    with caplog.at_level(logging.WARNING):
+        result = get_remote_correlations(tenant)
+
+    assert sorted(r["global_rule_id"] for r in result) == sorted(f"r{i}" for i in range(150))
+    assert len(tenant.calls) == 4
+    assert "reading again" in caplog.text
+
+
+def test_duplicate_read_twice_stops(tmp_path: Path) -> None:
+    rules = [_rule(f"r{i}") for i in range(150)]
+    rules[120] = _rule("r99")  # every read sees r99 twice
+    tenant = FakeTenant(rules)
+    directory = tmp_path / "rules"
+    directory.mkdir()
+    (directory / "keep.yaml").write_text("global_rule_id: keep\n", encoding="utf-8")
+    before = _snapshot(directory)
+
+    with pytest.raises(ContentError, match="kept changing"):
+        get_correlations(tenant, directory, init=True)
+
+    assert _snapshot(directory) == before
+    assert len(tenant.calls) == 4  # two full reads of two pages
+
+
+@pytest.mark.parametrize("init", [True, False], ids=["init", "update"])
+def test_api_error_mid_read_leaves_files_untouched(tmp_path: Path, init: bool) -> None:
+    directory = tmp_path / "rules"
+    directory.mkdir()
+    (directory / "old.yaml").write_text(to_yaml(_rule("old")), encoding="utf-8")
+    before = _snapshot(directory)
+    tenant = FakeTenant([_rule(f"r{i}") for i in range(250)], fail_on_call=2)
+
+    with pytest.raises(ApiError):
+        get_correlations(tenant, directory, init=init)
+
+    assert _snapshot(directory) == before
+
+
+@pytest.mark.parametrize("bad_id", ["../evil", ".hidden", "a" * 65, "with space", "", "a/b"])
+@pytest.mark.parametrize("init", [True, False], ids=["init", "update"])
+def test_unsafe_global_rule_id_stops_before_any_change(tmp_path: Path, bad_id: str, init: bool) -> None:
+    directory = tmp_path / "rules"
+    directory.mkdir()
+    (directory / "old.yaml").write_text(to_yaml(_rule("old")), encoding="utf-8")
+    before = _snapshot(directory)
+    tenant = FakeTenant([_rule("good"), _rule(bad_id, name="Bad one")])
+
+    with pytest.raises(ContentError, match="Bad one"):
+        get_correlations(tenant, directory, init=init)
+
+    assert _snapshot(directory) == before
+
+
+def test_ids_differing_only_in_case_stop(tmp_path: Path) -> None:
+    tenant = FakeTenant([_rule("Rule_A"), _rule("rule_a")])
+
+    with pytest.raises(ContentError, match="differ only in case"):
+        get_correlations(tenant, tmp_path / "rules", init=True)
+
+    assert not (tmp_path / "rules").exists()
+
+
+# --- --init --------------------------------------------------------------------------------------------------------
+
+
+def test_init_replaces_everything_in_the_folder(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    directory = tmp_path / "rules"
+    (directory / "notes" / "deeper").mkdir(parents=True)
+    (directory / "notes" / "x.yaml").write_text("old\n", encoding="utf-8")
+    (directory / "README.md").write_text("readme\n", encoding="utf-8")
+    (directory / ".hidden").write_text("hidden\n", encoding="utf-8")
+    (directory / "stale.yaml").write_text(to_yaml(_rule("stale")), encoding="utf-8")
+    (directory / "hand-named.yaml").write_text(to_yaml(_rule("a")), encoding="utf-8")
+    (directory / VERSIONS_FILE).write_text("stale: 00\n", encoding="utf-8")
+    tenant = FakeTenant([_rule("a"), _rule("b"), _rule("c")])
+
+    with caplog.at_level(logging.INFO):
+        get_correlations(tenant, directory, init=True)
+
+    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, "a.yaml", "b.yaml", "c.yaml"]
+    assert load_versions(directory) == {r: rule_hash(_rule(r)) for r in ("a", "b", "c")}
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["rules"]  # no staging or backup folder left behind
+    assert "Deleting 3 files and folders" in caplog.text
+    assert ".hidden, README.md, notes/" in caplog.text
+    assert "Retrieved a total of 3 correlation rules" in caplog.text
+    assert f"Writing 3 rule files to {directory}" in caplog.text
+
+
+def test_init_on_folder_with_only_rule_files_does_not_warn(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("a")]), directory, init=True)
+
+    with caplog.at_level(logging.WARNING):
+        get_correlations(FakeTenant([_rule("b")]), directory, init=True)
+
+    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, "b.yaml"]
+    assert "Deleting" not in caplog.text
+
+
+def test_init_removes_symlinks_without_following_them(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "precious.txt").write_text("keep me\n", encoding="utf-8")
+    directory = tmp_path / "rules"
+    directory.mkdir()
+    (directory / "link-to-dir").symlink_to(outside, target_is_directory=True)
+    (directory / "link-to-file.yaml").symlink_to(outside / "precious.txt")
+
+    get_correlations(FakeTenant([_rule("a")]), directory, init=True)
+
+    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, "a.yaml"]
+    assert (outside / "precious.txt").read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_init_through_symlinked_folder_keeps_the_link(tmp_path: Path) -> None:
+    real = tmp_path / "real-rules"
+    real.mkdir()
+    (real / "old.txt").write_text("old\n", encoding="utf-8")
+    link = tmp_path / "rules"
+    link.symlink_to(real, target_is_directory=True)
+
+    get_correlations(FakeTenant([_rule("a")]), link, init=True)
+
+    assert link.is_symlink()
+    assert sorted(path.name for path in real.iterdir()) == [VERSIONS_FILE, "a.yaml"]
+
+
+def test_init_keeps_folder_permissions(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    directory.mkdir(mode=0o750)
+    directory.chmod(0o750)
+
+    get_correlations(FakeTenant([_rule("a")]), directory, init=True)
+
+    assert directory.stat().st_mode & 0o777 == 0o750
+
+
+def test_init_write_failure_leaves_folder_untouched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = tmp_path / "rules"
+    (directory / "notes").mkdir(parents=True)
+    (directory / "notes" / "n.txt").write_text("note\n", encoding="utf-8")
+    (directory / "old.yaml").write_text(to_yaml(_rule("old")), encoding="utf-8")
+    before = _snapshot(directory)
+    calls = {"n": 0}
+    real_write = commands.write_text_atomic
+
+    def failing_write(path: Path, text: str) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError(28, "No space left on device")
+        real_write(path, text)
+
+    monkeypatch.setattr(commands, "write_text_atomic", failing_write)
+
+    with pytest.raises(ContentError, match="No space left"):
+        get_correlations(FakeTenant([_rule("a"), _rule("b"), _rule("c")]), directory, init=True)
+
+    assert _snapshot(directory) == before
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["rules"]
+
+
+def test_init_swap_failure_puts_the_old_folder_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = tmp_path / "rules"
+    directory.mkdir()
+    (directory / "old.yaml").write_text(to_yaml(_rule("old")), encoding="utf-8")
+    before = _snapshot(directory)
+    real_rename = Path.rename
+
+    def rename(self: Path, target: Path) -> Path:
+        if self.name.startswith(".rules-new-"):
+            raise OSError(13, "Permission denied")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+
+    with pytest.raises(ContentError, match="Permission denied"):
+        get_correlations(FakeTenant([_rule("a")]), directory, init=True)
+
+    assert _snapshot(directory) == before
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["rules"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["config-inside", "config-deeper", "git-root", "home"],
+)
+def test_init_refuses_to_clear_unsafe_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    directory = tmp_path / "repo"
+    (directory / "sub").mkdir(parents=True)
+    config_path = None
+    if case == "config-inside":
+        config_path = directory / "cortex-sync.ini"
+    elif case == "config-deeper":
+        config_path = directory / "sub" / "cortex-sync.ini"
+    elif case == "git-root":
+        (directory / ".git").mkdir()
+    else:
+        monkeypatch.setattr(Path, "home", lambda: directory)
+    if config_path is not None:
+        config_path.write_text("[instance:dev]\n", encoding="utf-8")
+    (directory / "keep.txt").write_text("keep\n", encoding="utf-8")
+    before = _snapshot(directory)
+    tenant = FakeTenant([_rule("a")])
+
+    with pytest.raises(ContentError, match="Refusing to clear"):
+        get_correlations(tenant, directory, init=True, config_path=config_path)
+
+    assert _snapshot(directory) == before
+    assert tenant.calls == []  # checked before the tenant is read
+
+
+def test_init_refuses_filesystem_root() -> None:
+    with pytest.raises(ContentError, match="filesystem root"):
+        get_correlations(FakeTenant([_rule("a")]), Path("/"), init=True)
+
+
+def test_update_does_not_apply_the_clear_guards(tmp_path: Path) -> None:
+    directory = tmp_path / "repo"
+    (directory / ".git").mkdir(parents=True)
+
+    get_correlations(FakeTenant([_rule("a")]), directory, init=False)
+
+    assert (directory / "a.yaml").is_file()
+    assert (directory / ".git").is_dir()
+
+
+def test_init_creates_missing_folder(tmp_path: Path) -> None:
+    directory = tmp_path / "deep" / "rules"
+
+    get_correlations(FakeTenant([_rule("a")]), directory, init=True)
+
+    assert _yaml_names(directory) == ["a.yaml"]
+
+
+def test_init_on_empty_tenant_changes_nothing(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    directory = tmp_path / "rules"
+    directory.mkdir()
+    (directory / "keep.yaml").write_text(to_yaml(_rule("keep")), encoding="utf-8")
+    before = _snapshot(directory)
+
+    with caplog.at_level(logging.INFO):
+        get_correlations(FakeTenant([]), directory, init=True)
+
+    assert _snapshot(directory) == before
+    assert "no custom correlation rules" in caplog.text
+
+
+def test_init_on_empty_tenant_does_not_create_folder(tmp_path: Path) -> None:
+    get_correlations(FakeTenant([]), tmp_path / "rules", init=True)
+
+    assert not (tmp_path / "rules").exists()
+
+
+def test_init_with_thousands_of_rules(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+
+    get_correlations(FakeTenant([_rule(f"r{i:04d}") for i in range(1234)]), directory, init=True)
+
+    assert len(_yaml_names(directory)) == 1234
+    assert len(load_versions(directory)) == 1234
+
+
+# --- --update ------------------------------------------------------------------------------------------------------
+
+
+def test_update_creates_rewrites_and_skips_and_deletes_nothing(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    directory.mkdir()
+    (directory / "my-name.yaml").write_text(to_yaml(_rule("changed", severity="SEV_020_LOW")), encoding="utf-8")
+    (directory / "same.yaml").write_text(to_yaml(_rule("same")), encoding="utf-8")
+    (directory / "local-only.yaml").write_text(to_yaml(_rule("local-only")), encoding="utf-8")
+    same_mtime = (directory / "same.yaml").stat().st_mtime_ns
+    tenant = FakeTenant([_rule("changed"), _rule("same"), _rule("new")])
+
+    get_correlations(tenant, directory, init=False)
+
+    assert _yaml_names(directory) == ["local-only.yaml", "my-name.yaml", "new.yaml", "same.yaml"]
+    assert parse_rule_text((directory / "my-name.yaml").read_text(encoding="utf-8"))["severity"] == "SEV_040_HIGH"
+    assert (directory / "same.yaml").stat().st_mtime_ns == same_mtime
+    assert set(load_versions(directory)) == {"changed", "same", "new", "local-only"}
+
+
+def test_second_update_changes_no_file(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    tenant = FakeTenant([_rule("a"), _rule("b", xql_query="dataset = x\n\n| filter y\n")])
+    get_correlations(tenant, directory, init=False)
+    before = _snapshot(directory)
+
+    get_correlations(tenant, directory, init=False)
+
+    assert _snapshot(directory) == before
+
+
+def test_update_after_init_changes_no_file(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    tenant = FakeTenant([_rule("a"), _rule("b")])
+    get_correlations(tenant, directory, init=True)
+    before = _snapshot(directory)
+
+    get_correlations(tenant, directory, init=False)
+
+    assert _snapshot(directory) == before
+
+
+def test_update_ignores_formatting_only_differences(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    directory.mkdir()
+    hand_written = (
+        "# my comment\n"
+        "name: 'Rule a'\n"
+        "global_rule_id: a\n"
+        "dataset: alerts\n"
+        'xql_query: "dataset = xdr_data\\n| filter event_type = 1\\n| fields actor_process_image_name\\n"\n'
+        "severity: SEV_040_HIGH\n"
+        "is_enabled: true\n"
+        "description: ~\n"
+        "alert_fields: {alpha: a, zeta: z}\n"
+        "mitre_defs: {'TA0006 - Credential Access': ['T1556 - Modify Authentication Process']}\n"
+    )
+    (directory / "a.yaml").write_text(hand_written, encoding="utf-8")
+    before = _snapshot(directory)
+
+    get_correlations(FakeTenant([_rule("a")]), directory, init=False)
+
+    assert _snapshot(directory)["a.yaml"] == before["a.yaml"]
+
+
+@pytest.mark.parametrize(
+    ("files", "message"),
+    [
+        ({"a.yaml": "name: [unclosed\n"}, "cannot be read as YAML"),
+        ({"a.yaml": "- just\n- a list\n"}, "does not hold a single rule"),
+        ({"a.yaml": "name: no id\n"}, "has no global_rule_id"),
+        ({"a.yaml": "global_rule_id: 1234\n"}, "quote it if it is a number"),
+        ({"a.yaml": "global_rule_id: x\n", "b.yaml": "global_rule_id: x\n"}, "is also in a.yaml"),
+        ({"a.yaml": "global_rule_id: x\nglobal_rule_id: y\n"}, "cannot be read as YAML"),
+    ],
+    ids=["unparsable", "not-mapping", "no-id", "numeric-id", "duplicate-id", "duplicate-key"],
+)
+def test_update_stops_on_bad_local_files(tmp_path: Path, files: dict[str, str], message: str) -> None:
+    directory = tmp_path / "rules"
+    directory.mkdir()
+    for name, text in files.items():
+        (directory / name).write_text(text, encoding="utf-8")
+    before = _snapshot(directory)
+    tenant = FakeTenant([_rule("x"), _rule("new")])
+
+    with pytest.raises(ContentError, match=re.escape(message)):
+        get_correlations(tenant, directory, init=False)
+
+    assert _snapshot(directory) == before
+    assert tenant.calls == []  # local files are checked before the tenant is read
+
+
+def test_update_does_not_overwrite_a_file_holding_another_rule(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    directory.mkdir()
+    (directory / "new.yaml").write_text(to_yaml(_rule("other")), encoding="utf-8")
+    before = _snapshot(directory)
+
+    with pytest.raises(ContentError, match=re.escape("new.yaml already exists")):
+        get_correlations(FakeTenant([_rule("new")]), directory, init=False)
+
+    assert _snapshot(directory) == before
+
+
+def test_update_on_missing_folder_creates_it(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+
+    get_correlations(FakeTenant([_rule("a")]), directory, init=False)
+
+    assert _yaml_names(directory) == ["a.yaml"]
+
+
+# --- file format ---------------------------------------------------------------------------------------------------
+
+
+def test_rule_file_format() -> None:
+    text = to_yaml({"zzz_unknown": 1, **_rule("a"), "created_by": "me", "modify_time": 1, "hits": 3})
+
+    assert text == (
+        "global_rule_id: a\n"
+        "name: Rule a\n"
+        "severity: SEV_040_HIGH\n"
+        "xql_query: |\n"
+        "  dataset = xdr_data\n"
+        "  | filter event_type = 1\n"
+        "  | fields actor_process_image_name\n"
+        "is_enabled: true\n"
+        "description:\n"
+        "alert_fields:\n"
+        "  alpha: a\n"
+        "  zeta: z\n"
+        "dataset: alerts\n"
+        "mitre_defs:\n"
+        "  TA0006 - Credential Access:\n"
+        "    - T1556 - Modify Authentication Process\n"
+        "zzz_unknown: 1\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "no newline at end\nsecond",
+        "trailing blank lines\n\n\n",
+        "  leading indent\nnext",
+        "\nstarts with newline",
+        "trailing space \nnext",
+        "windows\r\nline",
+        "tab\tinside\nnext",
+        "line\u2028separator\nnext",
+        "bell\x07\nnext",
+        "unicode שלום 😀\nnext",
+        "x " * 300,
+        "a: b\n- c\n# not a comment",
+        "",
+    ],
+)
+def test_strings_round_trip(value: str) -> None:
+    rule = _rule("a", xql_query=value)
+
+    assert parse_rule_text(to_yaml(rule))["xql_query"] == value
+
+
+@pytest.mark.parametrize("rule_id", ["20240117", "true", "on", "null", "1e5", "0x1F", "2024-01-01", "1_000", "-"])
+def test_number_like_ids_stay_strings(tmp_path: Path, rule_id: str) -> None:
+    directory = tmp_path / "rules"
+
+    get_correlations(FakeTenant([_rule(rule_id)]), directory, init=True)
+
+    assert parse_rule_text((directory / f"{rule_id}.yaml").read_text(encoding="utf-8"))["global_rule_id"] == rule_id
+    assert load_versions(directory) == {rule_id: rule_hash(_rule(rule_id))}
+
+
+def test_rule_id_is_never_written(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+
+    get_correlations(FakeTenant([_rule("a", rule_id=987654)]), directory, init=True)
+
+    text = (directory / "a.yaml").read_text(encoding="utf-8")
+    assert "rule_id: 987654" not in text
+    assert "987654" not in text
+    assert "rule_id" not in parse_rule_text(text)
+
+
+# --- versions file -------------------------------------------------------------------------------------------------
+
+
+def test_versions_file_format(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    rules = [_rule("b"), _rule("a"), _rule("c")]
+
+    get_correlations(FakeTenant(rules), directory, init=True)
+
+    lines = (directory / VERSIONS_FILE).read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "# Generated by cortex-sync. Do not edit."
+    assert lines[1:] == [f"{r}: {rule_hash(_rule(r))}" for r in ("a", "b", "c")]
+
+
+def test_hash_ignores_formatting_rule_id_and_key_order() -> None:
+    rule = _rule("a")
+    reordered = dict(reversed(list(rule.items())))
+
+    assert rule_hash(rule) == rule_hash({**reordered, "rule_id": 1, "modify_time": 2})
+    assert rule_hash(rule) == rule_hash(parse_rule_text(to_yaml(rule)))
+    assert rule_hash(rule) != rule_hash({**rule, "severity": "SEV_020_LOW"})
+
+
+def test_versions_file_tracks_update(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("a")]), directory, init=True)
+    first = load_versions(directory)
+
+    get_correlations(FakeTenant([_rule("a", severity="SEV_020_LOW"), _rule("b")]), directory, init=False)
+
+    second = load_versions(directory)
+    assert set(second) == {"a", "b"}
+    assert second["a"] != first["a"]
+    assert second["a"] == rule_hash(_rule("a", severity="SEV_020_LOW"))
+
+
+# --- command line --------------------------------------------------------------------------------------------------
+
+
+class _FakeResponse:
+    def __init__(self, body: dict[str, Any], status_code: int = 200) -> None:
+        self.status_code = status_code
+        self._body = body
+        self.headers: dict[str, str] = {}
+        self.text = ""
+        self.reason = "OK"
+
+    def json(self) -> dict[str, Any]:
+        return self._body
+
+
+class _FakeSession:
+    """Stands in for requests.Session: serves correlations/get pages and records request bodies."""
+
+    def __init__(self, rules: list[Rule]) -> None:
+        self.rules = rules
+        self.bodies: list[dict[str, Any]] = []
+        self.urls: list[str] = []
+
+    def post(self, url: str, *, json: dict[str, Any], **_kwargs: Any) -> _FakeResponse:  # noqa: ANN401
+        self.urls.append(url)
+        self.bodies.append(json)
+        data = json["request_data"]
+        page = self.rules[data["search_from"] : data["search_to"]]
+        return _FakeResponse({"objects_count": len(page), "objects": page, "objects_type": "correlations"})
+
+
+def test_cli_pull_init_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "42")
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY", "k" * 128)
+    monkeypatch.delenv("CORTEX_SYNC_INSTANCE", raising=False)
+    (tmp_path / "cortex-sync.ini").write_text(
+        "[instance:dev]\nxsiam_url = https://dev.example.invalid\n"
+        "[content]\ncorrelations_dir = ./content/correlations\n"
+        "[sync]\nmax_workers = 1\n",  # one page at a time, so the exact calls are known
+        encoding="utf-8",
+    )
+    session = _FakeSession([_rule(f"r{i:03d}") for i in range(150)])
+    monkeypatch.setattr(client_module.requests, "Session", lambda: session)
+
+    code = main(["correlations", "pull", "--init"])
+
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert len(_yaml_names(tmp_path / "content" / "correlations")) == 150
+    assert all(url.endswith(endpoints.CORRELATIONS_GET) for url in session.urls)
+    assert [b["request_data"] for b in session.bodies] == [
+        {"search_from": 0, "search_to": 100},
+        {"search_from": 100, "search_to": 200},
+    ]
+    assert "INFO | get_correlations | Attempting to pull correlations from XSIAM" in captured.err
+    assert "INFO | get_remote_correlations | Retrieved a total of 150 correlation rules" in captured.err
+    assert "INFO | dump_correlations | Writing 150 rule files to" in captured.err
+
+
+def test_cli_pull_failure_exits_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "42")
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY", "k" * 128)
+    monkeypatch.delenv("CORTEX_SYNC_INSTANCE", raising=False)
+    (tmp_path / "cortex-sync.ini").write_text(
+        "[instance:dev]\nxsiam_url = https://dev.example.invalid\n"
+        "[content]\ncorrelations_dir = ./content/correlations\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "content" / "correlations").mkdir(parents=True)
+    (tmp_path / "content" / "correlations" / "bad.yaml").write_text("name: no id\n", encoding="utf-8")
+    monkeypatch.setattr(client_module.requests, "Session", lambda: _FakeSession([]))
+
+    code = main(["correlations", "pull", "--update"])
+
+    assert code == 1
+    assert "bad.yaml: has no global_rule_id" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("correlations_dir", [".", "./", ".."])
+def test_cli_pull_init_refuses_to_clear_the_config_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], correlations_dir: str
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "42")
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY", "k" * 128)
+    monkeypatch.delenv("CORTEX_SYNC_INSTANCE", raising=False)
+    (project / "cortex-sync.ini").write_text(
+        f"[instance:dev]\nxsiam_url = https://dev.example.invalid\n[content]\ncorrelations_dir = {correlations_dir}\n",
+        encoding="utf-8",
+    )
+    before = _snapshot(tmp_path)
+    session = _FakeSession([_rule("a")])
+    monkeypatch.setattr(client_module.requests, "Session", lambda: session)
+
+    code = main(["correlations", "pull", "--init"])
+
+    assert code == 1
+    assert "Refusing to clear" in capsys.readouterr().err
+    assert _snapshot(tmp_path) == before
+    assert session.urls == []
+
+
+# --- copied files: a renamed copy that kept the original global_rule_id ---------------------------------------------
+
+
+def test_duplicate_id_names_the_copy_and_suggests_its_own_id(tmp_path: Path) -> None:
+    (tmp_path / "okta_mfa.yaml").write_text(to_yaml(_rule("okta_mfa")), encoding="utf-8")
+    (tmp_path / "okta_mfa_v2.yaml").write_text(to_yaml(_rule("okta_mfa", name="Copy")), encoding="utf-8")
+
+    with pytest.raises(ContentError) as excinfo:
+        load_local_rules(tmp_path)
+
+    message = str(excinfo.value)
+    assert "okta_mfa_v2.yaml looks like a copy: its file name does not match its global_rule_id" in message
+    assert "Give it its own global_rule_id and name, e.g. global_rule_id: okta_mfa_v2" in message
+
+
+@pytest.mark.parametrize(
+    "names",
+    [("a.yaml", "b.yaml"), ("okta mfa (copy).yaml", "okta_mfa.yaml")],
+    ids=["neither-matches", "copy-name-not-a-valid-id"],
+)
+def test_duplicate_id_hint_only_when_it_can_tell(tmp_path: Path, names: tuple[str, str]) -> None:
+    for name in names:
+        (tmp_path / name).write_text(to_yaml(_rule("okta_mfa", name=name)), encoding="utf-8")
+
+    with pytest.raises(ContentError) as excinfo:
+        load_local_rules(tmp_path)
+
+    message = str(excinfo.value)
+    if names[1] == "okta_mfa.yaml":  # one file matches: the copy is named, but its name cannot be suggested as an ID
+        assert "okta mfa (copy).yaml looks like a copy" in message
+        assert "e.g." not in message
+    else:
+        assert "looks like a copy" not in message
+
+
+def test_misnamed_file_warns_once_but_still_loads(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    (tmp_path / "good.yaml").write_text(to_yaml(_rule("good")), encoding="utf-8")
+    (tmp_path / "renamed.yaml").write_text(to_yaml(_rule("original")), encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        rules = load_local_rules(tmp_path)
+
+    assert sorted(rules) == ["good", "original"]
+    assert caplog.messages == [
+        "renamed.yaml holds global_rule_id 'original'; name rule files <global_rule_id>.yaml to avoid mistakes"
+    ]
+
+
+def test_pull_update_warns_about_a_misnamed_file_only_once(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    (tmp_path / "renamed.yaml").write_text(to_yaml(_rule("a")), encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        get_correlations(FakeTenant([_rule("a", name="changed")]), tmp_path, init=False)
+
+    assert sum("renamed.yaml holds" in message for message in caplog.messages) == 1

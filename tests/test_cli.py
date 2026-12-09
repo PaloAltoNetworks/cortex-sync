@@ -1,0 +1,521 @@
+# Copyright 2026 Palo Alto Networks, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for command line parsing: picking the instance and config file, help, usage errors and exit codes."""
+
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from cortex_sync.__main__ import main
+from cortex_sync.content.correlations import commands as correlations
+from cortex_sync.content.correlations.files import is_valid_global_rule_id
+from cortex_sync.core.config import AppConfig, load_config
+
+type Runner = Callable[[list[str]], tuple[int, str]]
+
+_INSTANCE_TEMPLATE = "[instance:{name}]\nxsiam_url = https://{name}.example.invalid\n"
+_CONTENT = "[content]\ncorrelations_dir = ./content/correlations\n"
+
+
+def _write_config(directory: Path, *names: str) -> Path:
+    config = directory / "cortex-sync.ini"
+    config.write_text("".join(_INSTANCE_TEMPLATE.format(name=n) for n in names) + _CONTENT, encoding="utf-8")
+    return config
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run every test in an empty directory, with fake credentials and no instance in the environment."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "42")
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY", "k" * 128)
+    monkeypatch.delenv("CORTEX_SYNC_INSTANCE", raising=False)
+
+
+@pytest.fixture
+def run(capsys: pytest.CaptureFixture[str]) -> Runner:
+    """Call main(argv) and return the exit code with stdout and stderr together."""
+
+    def _run(args: list[str]) -> tuple[int, str]:
+        code = main(args)
+        captured = capsys.readouterr()
+        return code, captured.out + captured.err
+
+    return _run
+
+
+@pytest.fixture
+def pushed(monkeypatch: pytest.MonkeyPatch) -> list[AppConfig]:
+    """Replace correlations.push with a recorder of the config it receives."""
+    calls: list[AppConfig] = []
+    monkeypatch.setattr(correlations, "push", lambda config, **_kwargs: calls.append(config))
+    return calls
+
+
+def test_push_without_instance_uses_the_only_instance(tmp_path: Path, run: Runner, pushed: list[AppConfig]) -> None:
+    config = _write_config(tmp_path, "dev")
+
+    code, output = run(["-c", str(config), "correlations", "push"])
+
+    assert code == 0, output
+    assert [c.instance.name for c in pushed] == ["dev"]
+
+
+def test_push_uses_default_config_file_in_current_directory(
+    tmp_path: Path, run: Runner, pushed: list[AppConfig]
+) -> None:
+    _write_config(tmp_path, "dev")
+
+    code, output = run(["correlations", "push"])
+
+    assert code == 0, output
+    assert [c.instance.name for c in pushed] == ["dev"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["-i", "prod", "correlations", "push"],
+        ["--instance", "prod", "correlations", "push"],
+        ["correlations", "push", "-i", "prod"],
+        ["correlations", "push", "--instance", "prod"],
+        ["--instance=prod", "correlations", "push"],
+    ],
+    ids=["root-short", "root-long", "command-short", "command-long", "equals"],
+)
+def test_instance_option_before_or_after_the_command(
+    tmp_path: Path, run: Runner, pushed: list[AppConfig], args: list[str]
+) -> None:
+    config = _write_config(tmp_path, "dev", "prod")
+
+    code, output = run(["-c", str(config), *args])
+
+    assert code == 0, output
+    assert [c.instance.name for c in pushed] == ["prod"]
+
+
+def test_option_after_the_command_wins(tmp_path: Path, run: Runner, pushed: list[AppConfig]) -> None:
+    config = _write_config(tmp_path, "dev", "prod")
+
+    code, output = run(["-c", str(config), "-i", "dev", "correlations", "push", "-i", "prod"])
+
+    assert code == 0, output
+    assert [c.instance.name for c in pushed] == ["prod"]
+
+
+def test_config_option_after_the_command(tmp_path: Path, run: Runner, pushed: list[AppConfig]) -> None:
+    config = _write_config(tmp_path, "dev")
+
+    code, output = run(["correlations", "push", "-c", str(config)])
+
+    assert code == 0, output
+    assert [c.instance.name for c in pushed] == ["dev"]
+
+
+def test_instance_from_environment(
+    tmp_path: Path, run: Runner, pushed: list[AppConfig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _write_config(tmp_path, "dev", "prod")
+    monkeypatch.setenv("CORTEX_SYNC_INSTANCE", "prod")
+
+    code, output = run(["-c", str(config), "correlations", "push"])
+
+    assert code == 0, output
+    assert [c.instance.name for c in pushed] == ["prod"]
+
+
+def test_instance_option_wins_over_environment(
+    tmp_path: Path, run: Runner, pushed: list[AppConfig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _write_config(tmp_path, "dev", "prod")
+    monkeypatch.setenv("CORTEX_SYNC_INSTANCE", "dev")
+
+    for args in (["-i", "prod", "correlations", "push"], ["correlations", "push", "-i", "prod"]):
+        code, output = run(["-c", str(config), *args])
+        assert code == 0, output
+
+    assert [c.instance.name for c in pushed] == ["prod", "prod"]
+
+
+def test_several_instances_without_choice_is_a_clear_error(
+    tmp_path: Path, run: Runner, pushed: list[AppConfig]
+) -> None:
+    config = _write_config(tmp_path, "dev", "prod")
+
+    code, output = run(["-c", str(config), "correlations", "push"])
+
+    assert code == 1
+    assert "dev, prod" in output
+    assert "--instance" in output
+    assert "Traceback" not in output
+    assert pushed == []
+
+
+def test_unknown_instance_lists_defined_ones(tmp_path: Path, run: Runner, pushed: list[AppConfig]) -> None:
+    config = _write_config(tmp_path, "dev", "prod")
+
+    code, output = run(["-c", str(config), "-i", "staging", "correlations", "push"])
+
+    assert code == 1
+    assert "Error: Unknown instance 'staging'" in output
+    assert "dev, prod" in output
+
+
+def test_expected_failure_exits_1_with_one_line(tmp_path: Path, run: Runner) -> None:
+    config = _write_config(tmp_path, "dev")
+
+    times = ["--start-time", "2026-01-01T00:00:00Z", "--end-time", "2026-01-02T00:00:00Z"]
+    code, output = run(["-c", str(config), "correlations", "test", "-f", "missing.yaml", *times])
+
+    assert code == 1
+    assert output.strip() == "Error: Rule file not found: missing.yaml"
+
+
+@pytest.mark.parametrize(
+    ("value", "millis", "text"),
+    [
+        ("30s", 30_000, "last 30s"),
+        ("10m", 600_000, "last 10m"),
+        ("2H", 7_200_000, "last 2h"),
+        ("7d", 604_800_000, "last 7d"),
+    ],
+)
+def test_test_relative_time(
+    run: Runner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str, millis: int, text: str
+) -> None:
+    config = _write_config(tmp_path, "dev")
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(correlations, "test", lambda _cfg, **kwargs: seen.update(kwargs))
+
+    code, output = run(["-c", str(config), "correlations", "test", "-f", "r.yaml", "--relative-time", value])
+
+    assert code == 0, output
+    assert seen["timeframe"] == {"relativeTime": millis}
+    assert seen["range_text"] == text
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--relative-time", "10"], "not a duration"),
+        (["--relative-time", "0m"], "not a duration"),
+        (["--relative-time", "10m", "--start-time", "2026-01-01T00:00:00Z"], "not both"),
+        (["--start-time", "2026-01-01T00:00:00Z"], "give --relative-time, or both"),
+        ([], "give --relative-time, or both"),
+    ],
+)
+def test_test_time_range_is_checked(run: Runner, tmp_path: Path, args: list[str], message: str) -> None:
+    config = _write_config(tmp_path, "dev")
+
+    code, output = run(["-c", str(config), "correlations", "test", "-f", "r.yaml", *args])
+
+    assert code == 2
+    assert message in output
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [("5", "between 10 and 3600"), ("3601", "between 10 and 3600"), ("soon", "not a whole number")],
+)
+def test_test_timeout_is_checked(run: Runner, value: str, message: str) -> None:
+    times = ["--start-time", "2026-01-01T00:00:00Z", "--end-time", "2026-01-02T00:00:00Z"]
+
+    code, output = run(["correlations", "test", "-f", "r.yaml", *times, "--timeout", value])
+
+    assert code == 2
+    assert message in output
+
+
+def test_verify_exit_code_is_returned(tmp_path: Path, run: Runner, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _write_config(tmp_path, "dev")
+    monkeypatch.setattr(correlations, "verify", lambda _cfg, **_kwargs: 1)
+
+    code, _output = run(["-c", str(config), "correlations", "verify", "--all"])
+
+    assert code == 1
+
+
+_ALL_COMMANDS = (
+    "config check",
+    "correlations pull",
+    "correlations status",
+    "correlations push",
+    "correlations verify",
+    "correlations test",
+    "utils uuid",
+)
+_CONFIG_COMMANDS = tuple(command for command in _ALL_COMMANDS if not command.startswith("utils "))
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["--help"], "Usage: cortex-sync <group> <command> [flags]"),
+        (["correlations", "--help"], "Usage: cortex-sync correlations <command> [flags]"),
+        (["correlations", "push", "--help"], "Usage: cortex-sync correlations push [--fail-fast] [-c PATH] [-i NAME]"),
+        (["config", "check", "-h"], "Usage: cortex-sync config check [-c PATH] [-i NAME]"),
+    ],
+    ids=["root", "group", "command", "short"],
+)
+def test_help_works_without_config_file(run: Runner, args: list[str], expected: str) -> None:
+    code, output = run(args)
+
+    assert code == 0, output
+    assert expected in output
+
+
+@pytest.mark.parametrize("command", ["", *_CONFIG_COMMANDS], ids=["root", *_CONFIG_COMMANDS])
+def test_help_shows_global_flags_last(run: Runner, command: str) -> None:
+    code, output = run([*command.split(), "--help"])
+
+    assert code == 0, output
+    assert "-c, --config PATH" in output
+    assert "-i, --instance NAME" in output
+    assert "only needed when the config file defines more than one" in " ".join(output.split())
+    flags = output.find("\nFlags")
+    if flags != -1:
+        assert flags < output.index("\nGlobal flags:")
+
+
+def test_root_help_lists_every_command_with_getting_started(run: Runner) -> None:
+    code, output = run(["--help"])
+
+    assert code == 0, output
+    assert "Getting started:" in output
+    assert "cortex-sync correlations pull --init" in output
+    for command in _ALL_COMMANDS:
+        assert f"\n  {command} " in output, command
+
+
+def test_root_help_lists_only_the_main_environment_variables(run: Runner) -> None:
+    code, output = run(["--help"])
+
+    assert code == 0, output
+    for name in ("CORTEX_SYNC_API_KEY_ID", "CORTEX_SYNC_API_KEY", "CORTEX_SYNC_AUTH_MODE", "CORTEX_SYNC_INSTANCE"):
+        assert name in output
+    for name in ("CORTEX_SYNC_BATCH_SIZE", "CORTEX_SYNC_MAX_WORKERS", "LOGGING_LEVEL"):
+        assert name not in output
+    assert "README.md" in output
+
+
+def test_group_help_lists_its_commands(run: Runner) -> None:
+    code, output = run(["correlations", "--help"])
+
+    assert code == 0, output
+    for command in ("pull", "status", "push", "verify", "test"):
+        assert f"\n  {command} " in output, command
+    assert "config check" not in output
+
+
+@pytest.mark.parametrize("command", _ALL_COMMANDS)
+def test_command_help_has_examples(run: Runner, command: str) -> None:
+    code, output = run([*command.split(), "--help"])
+
+    assert code == 0, output
+    assert "Examples:" in output
+    assert f"$ cortex-sync {command}" in output
+
+
+@pytest.mark.parametrize(
+    ("command", "usage"),
+    [("correlations pull", "(--init | --update)"), ("correlations verify", "(--all | -f FILE ...)")],
+)
+def test_help_shows_the_required_choice(run: Runner, command: str, usage: str) -> None:
+    code, output = run([*command.split(), "--help"])
+
+    assert code == 0, output
+    assert usage in output.splitlines()[0]
+    assert "Flags (choose one):" in output
+
+
+def test_push_help_lists_exit_codes(run: Runner) -> None:
+    code, output = run(["correlations", "push", "--help"])
+
+    assert code == 0, output
+    assert "Exit codes:" in output
+    assert "Stopped before writing anything" in output
+
+
+@pytest.mark.parametrize("command", ["", "correlations", *_ALL_COMMANDS])
+def test_help_fits_in_80_columns(run: Runner, monkeypatch: pytest.MonkeyPatch, command: str) -> None:
+    monkeypatch.setenv("COLUMNS", "80")
+
+    code, output = run([*command.split(), "--help"])
+
+    assert code == 0, output
+    assert [line for line in output.splitlines() if len(line) > 79] == []
+
+
+def test_version(run: Runner) -> None:
+    code, output = run(["--version"])
+
+    assert code == 0
+    assert output.startswith("cortex-sync ")
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        ([], "the following arguments are required: <group>"),
+        (["correlations"], "the following arguments are required: <command>"),
+        (["nope"], "invalid choice: 'nope'"),
+        (["correlations", "nope"], "invalid choice: 'nope'"),
+        (["correlations", "push", "--bogus"], "unrecognized arguments: --bogus"),
+        (["correlations", "pull"], "one of the arguments --init --update is required"),
+        (["correlations", "pull", "--init", "--update"], "argument --update: not allowed with argument --init"),
+        (["correlations", "verify"], "one of the arguments --all -f/--file is required"),
+        (["correlations", "verify", "--all", "-f", "a.yaml"], "argument -f/--file: not allowed with argument --all"),
+        (["correlations", "test", "--start-time", "2026-01-01T00:00:00Z"], "the following arguments are required"),
+    ],
+    ids=[
+        "no-command",
+        "no-subcommand",
+        "bad-group",
+        "bad-command",
+        "bad-option",
+        "pull-none",
+        "pull-both",
+        "verify-none",
+        "verify-both",
+        "test-missing",
+    ],
+)
+def test_usage_errors_exit_2(run: Runner, args: list[str], message: str) -> None:
+    code, output = run(args)
+
+    assert code == 2
+    assert message in output
+    assert "Usage: cortex-sync" in output
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "message"),
+    [
+        ("yesterday", "2026-01-02T00:00:00Z", "'yesterday' is not an ISO 8601 date and time"),
+        ("2026-01-01T00:00:00", "2026-01-02T00:00:00Z", "has no timezone"),
+        ("2026-01-02T00:00:00Z", "2026-01-01T00:00:00Z", "--end-time must be after --start-time"),
+    ],
+    ids=["not-iso", "no-timezone", "end-before-start"],
+)
+def test_test_command_checks_times(run: Runner, start: str, end: str, message: str) -> None:
+    code, output = run(["correlations", "test", "-f", "r.yaml", "--start-time", start, "--end-time", end])
+
+    assert code == 2
+    assert message in output
+
+
+def test_test_command_passes_parsed_values(tmp_path: Path, run: Runner, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _write_config(tmp_path, "dev")
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(correlations, "test", lambda _cfg, **kwargs: seen.update(kwargs))
+
+    code, output = run(
+        [
+            "-c",
+            str(config),
+            "correlations",
+            "test",
+            "-f",
+            "r.yaml",
+            "--start-time",
+            "2026-09-01T07:30:00+02:00",
+            "--end-time",
+            "2026-09-01T06:00:00Z",
+        ]
+    )
+
+    assert code == 0, output
+    assert seen["file"] == Path("r.yaml")
+    assert seen["timeframe"] == {"from": 1_788_240_600_000, "to": 1_788_242_400_000}
+    assert seen["range_text"] == "2026-09-01T05:30:00Z .. 2026-09-01T06:00:00Z"  # the +02:00 start is shown in UTC
+    assert seen["output"] is None
+    assert seen["timeout"] == 300
+
+
+def test_verify_collects_repeated_files(tmp_path: Path, run: Runner, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _write_config(tmp_path, "dev")
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(correlations, "verify", lambda _cfg, **kwargs: seen.update(kwargs))
+
+    code, output = run(["-c", str(config), "correlations", "verify", "-f", "a.yaml", "--file", "b.yaml"])
+
+    assert code == 0, output
+    assert seen == {"verify_all": False, "files": (Path("a.yaml"), Path("b.yaml"))}
+
+
+@pytest.mark.parametrize("instance", [None, "prod"], ids=["implicit", "explicit"])
+def test_example_config_loads(instance: str | None) -> None:
+    """The example defines one tenant (prod), so no instance needs to be chosen."""
+    example = Path(__file__).resolve().parent.parent / "cortex-sync.ini.example"
+
+    config = load_config(example, instance)
+
+    assert config.instance.name == "prod"
+    assert config.instance.api_url.startswith("https://api-")
+    assert config.content.correlations_dir == example.parent / "content" / "correlations"
+
+
+@pytest.mark.parametrize(
+    ("content_section", "expected"),
+    [
+        ("", "content/correlations"),
+        ("[content]\n", "content/correlations"),
+        ("[content]\ncorrelations_dir =\n", "content/correlations"),
+        ("[content]\ncorrelations_dir = ./my/rules\n", "my/rules"),
+    ],
+    ids=["no-section", "empty-section", "empty-value", "custom"],
+)
+def test_correlations_dir_defaults_to_content_correlations(tmp_path: Path, content_section: str, expected: str) -> None:
+    config_path = tmp_path / "cortex-sync.ini"
+    config_path.write_text(_INSTANCE_TEMPLATE.format(name="dev") + content_section, encoding="utf-8")
+
+    config = load_config(config_path, None)
+
+    assert config.content.correlations_dir == (tmp_path / expected).resolve()
+
+
+def test_uuid_prints_a_new_valid_global_rule_id(
+    tmp_path: Path, run: Runner, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)  # no config file here: none is needed
+
+    first = main(["utils", "uuid"])
+    second = main(["utils", "uuid"])
+
+    out = capsys.readouterr().out.split()
+    assert (first, second) == (0, 0)
+    assert len(out) == 2
+    assert out[0] != out[1]
+    for value in out:
+        assert uuid.UUID(value).version == 4
+        assert value == str(uuid.UUID(value))  # lowercase, with hyphens
+        assert is_valid_global_rule_id(value)
+
+
+def test_uuid_help_has_no_config_flags(run: Runner) -> None:
+    code, output = run(["utils", "uuid", "--help"])
+
+    assert code == 0, output
+    assert "Usage: cortex-sync utils uuid\n" in output
+    assert "--config" not in output
+    assert "--instance" not in output
+
+
+def test_utils_group_lists_its_tools(run: Runner) -> None:
+    code, output = run(["utils", "--help"])
+
+    assert code == 0, output
+    assert "Usage: cortex-sync utils <command> [flags]" in output
+    assert "\n  uuid " in output
+    assert "correlations" not in output
+
+
+@pytest.mark.parametrize("args", [["uuid"], ["correlations", "uuid"]])
+def test_uuid_only_lives_under_utils(run: Runner, args: list[str]) -> None:
+    code, output = run(args)
+
+    assert code == 2
+    assert "invalid choice: 'uuid'" in output
