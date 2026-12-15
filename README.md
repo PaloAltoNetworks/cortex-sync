@@ -96,7 +96,7 @@ my-dac-repo/
 ├── .gitignore
 ├── cortex-sync.ini            (optional, git-ignored)
 └── correlations/
-    ├── .correlations-versions
+    ├── aws_root_login.yaml
     ├── okta_mfa_bypass.yaml
     └── ...
 ```
