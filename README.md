@@ -86,25 +86,12 @@ git add correlations && git commit -m "Add Okta rule" && git push
 **4. Set up CI.** Copy an [example pipeline](docs/ci.md#examples) and set three variables in the CI system's secret
 store. Pull requests run `verify`; merges to `main` run `verify`, `status` and `push`.
 
-## Commands
-
-| Command | What it does |
-|---|---|
-| [`config check`](docs/commands.md#config-check) | Show the settings in use and test the connection |
-| [`correlations pull`](docs/commands.md#correlations-pull) | Download rules from the tenant into local files (`--init` or `--update`) |
-| [`correlations status`](docs/commands.md#correlations-status) | Show local changes since the last pull (no tenant needed) |
-| [`correlations push`](docs/commands.md#correlations-push) | Make the tenant match the local files |
-| [`correlations verify`](docs/commands.md#correlations-verify) | Check rule files with the tenant, without saving them (`-a` or `-f FILE`) |
-| [`correlations test`](docs/commands.md#correlations-test) | Run a rule's XQL over a time range, without saving |
-| [`correlations new`](docs/commands.md#correlations-new) | Create an empty rule file with a new `global_rule_id` (no tenant needed) |
-| [`utils uuid`](docs/commands.md#utils-uuid) | Print a new random ID |
-
-`cortex-sync --help` and `cortex-sync <group> <command> --help` show every flag with examples.
-
 ## Documentation
 
+`cortex-sync --help` lists every command; `cortex-sync <group> <command> --help` shows its flags with examples.
+
 - [Configuration](docs/configuration.md): all settings, the config file, several tenants (`-i`), `.env`, errors.
-- [Commands](docs/commands.md): each command with example output, exit codes, and how pull and push work.
+- [Commands](docs/commands.md): every command with example output, exit codes, and how pull and push work.
 - [CI](docs/ci.md): pipelines for GitHub, GitLab and Bitbucket, per-environment secrets, authentication.
 - [Security](docs/security.md): how keys are protected. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 - [Examples](examples/): config files and CI pipelines to copy.
