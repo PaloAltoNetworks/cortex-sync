@@ -19,15 +19,15 @@ pipelines:
       - step:
           name: Verify rules
           script:
-            # Replace <tag> with a release tag or commit SHA of cortex-sync.
-            - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git@<tag>"
+            # Installs the latest cortex-sync. To pin a version, add @<commit SHA> to the URL.
+            - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
             - cortex-sync correlations verify --all
   branches:
     main:
       - step:
           name: Push rules to the tenant
           script:
-            - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git@<tag>"
+            - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
             - cortex-sync correlations verify --all
             - cortex-sync correlations status --detailed
             - cortex-sync correlations push

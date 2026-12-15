@@ -19,8 +19,8 @@ pipelines:
           name: Verify rules with dev
           deployment: dev
           script:
-            # Replace <tag> with a release tag or commit SHA of cortex-sync.
-            - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git@<tag>"
+            # Installs the latest cortex-sync. To pin a version, add @<commit SHA> to the URL.
+            - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
             - cortex-sync -i dev correlations verify --all
   branches:
     main:
@@ -28,7 +28,7 @@ pipelines:
           name: Push rules to prod
           deployment: production
           script:
-            - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git@<tag>"
+            - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
             - cortex-sync -i prod correlations verify --all
             - cortex-sync -i prod correlations status --detailed
             - cortex-sync -i prod correlations push

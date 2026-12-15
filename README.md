@@ -143,8 +143,8 @@ No config file is needed in CI. Each job gets the tenant from three variables, s
 | Bitbucket Pipelines | Repository settings > Deployments (`deployment:` in the step) | deployment permissions (Premium) |
 | Others (Azure DevOps, Jenkins, CircleCI ...) | any secret store that sets environment variables for a job | the platform's branch or approval rules |
 
-Install from GitHub: `pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git@<tag>"`.
-Replace `<tag>` with a release tag or commit SHA.
+Install the latest version from GitHub: `pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"`.
+To pin a version, add `@<commit SHA>` (or `@<tag>` once releases are tagged) to the URL.
 
 ### Authentication
 
