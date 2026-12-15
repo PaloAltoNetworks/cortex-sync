@@ -19,7 +19,7 @@ Security fixes are made on the latest release only.
 
 | Version | Supported |
 |---|---|
-| 0.1.x | Yes |
+| 1.0.x | Yes |
 
 ## Handling secrets
 
