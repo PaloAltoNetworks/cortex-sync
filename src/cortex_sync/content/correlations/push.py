@@ -3,16 +3,18 @@
 
 """``correlations push``: make the tenant match the local rule files.
 
-1. Before any write: load the rule files and the versions file, and read every tenant rule. Any problem raises
-   ``PushAbortedError`` (exit code 2): nothing was sent.
+1. Before any write: load the rule files and the versions file, and read every tenant rule.
 2. Plan by ``global_rule_id`` (local wins): a rule file not in the tenant is created, one that differs is updated,
-   an identical one is skipped. An ID in the versions file with no rule file (deleted in Git) is deleted from the
-   tenant. Tenant rules in neither are left alone.
-3. Send creates/updates, then deletes, in batches of ``batch_size``, ``max_workers`` batches at a time. A failure
+   an identical one is skipped. An ID in the versions file with no rule file (deleted in Git since the last pull)
+   is deleted from the tenant. Tenant rules in neither (created in the UI and never pulled) are left alone.
+3. Validate: every rule to create or update is checked with ``correlations/verify``. One invalid rule stops the push.
+   Any problem in steps 1-3 raises ``PushAbortedError`` (exit code 2): nothing was sent.
+4. Send creates/updates, then deletes, in batches of ``batch_size``, ``max_workers`` batches at a time. A failure
    fails only its rule (or its whole batch when the call fails) and the push goes on; with ``fail_fast`` no new batch
    starts and the rest are skipped. Nothing is rolled back: fix and rerun, a rerun only sends what still differs.
-4. Update the versions file for the rules now in sync (failed and skipped ones keep their old entry), then print a
-   per-rule report and a summary. Return 0 when every rule was pushed, else 1.
+5. Print a per-rule report and a summary. Return 0 when every rule was pushed, else 1.
+
+Push never changes local files, including the versions file: only ``pull`` writes it.
 """
 
 import logging
@@ -25,20 +27,18 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
-from cortex_sync.common.exceptions import CortexSyncError, PushAbortedError
+from cortex_sync.common.exceptions import ContentError, CortexSyncError, PushAbortedError
 from cortex_sync.content.correlations.files import (
     GLOBAL_RULE_ID,
-    VERSIONS_FILE,
     LocalRule,
     check_case_collisions,
     load_local_rules,
     load_versions,
     normalize,
-    rule_hash,
     same_rule,
-    write_version_hashes,
 )
 from cortex_sync.content.correlations.remote import CorrelationsReader, get_remote_correlations
+from cortex_sync.core.cortex_api.client import INVALID, VERIFY_MAX_RULES, VerifyResult
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,8 @@ class CorrelationsWriter(CorrelationsReader, Protocol):
     def insert_correlations(self, rules: Sequence[Mapping[str, Any]]) -> dict[str, str]: ...
 
     def delete_correlations(self, global_rule_ids: Sequence[str]) -> None: ...
+
+    def verify_correlations(self, rules: Sequence[Mapping[str, Any]]) -> list[VerifyResult]: ...
 
 
 @dataclass
@@ -82,27 +84,24 @@ def update_remote_correlations(
         versions = load_versions(directory)
         remote = {str(rule[GLOBAL_RULE_ID]): rule for rule in get_remote_correlations(client, max_workers=max_workers)}
         check_case_collisions(local.keys() | remote.keys())
+        logger.info("Checking if any correlation updates are required")
+        items, unchanged = _plan(local, versions, remote)
+        if not items:
+            logger.info("No correlation updates are required")
+        inserts = [item for item in items if item.action != DELETE]
+        deletes = [item for item in items if item.action == DELETE]
+        _validate(client, inserts, max_workers)
     except CortexSyncError as exc:
         raise PushAbortedError(f"push stopped before writing anything to the tenant: {exc}") from exc
 
-    logger.info("Checking if any correlation updates are required")
-    items, unchanged = _plan(local, versions, remote)
-    if not items:
-        logger.info("No correlation updates are required")
-
-    inserts = [item for item in items if item.action != DELETE]
-    deletes = [item for item in items if item.action == DELETE]
     stop = threading.Event()  # set by the first failure when fail_fast
-    try:
-        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="push") as pool:
-            for group, send in ((inserts, _insert_batch), (deletes, _delete_batch)):  # deletes after inserts
-                batches = [group[start : start + batch_size] for start in range(0, len(group), batch_size)]
-                list(pool.map(partial(_send, client, send, fail_fast, stop), batches))
-    finally:
-        saved = _save_versions(directory, local, versions, items)  # record what reached the tenant, even on Ctrl-C
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="push") as pool:
+        for group, send in ((inserts, _insert_batch), (deletes, _delete_batch)):  # deletes after inserts
+            batches = [group[start : start + batch_size] for start in range(0, len(group), batch_size)]
+            list(pool.map(partial(_send, client, send, fail_fast, stop), batches))
     _print_report(items)
     log_summary(items, len(unchanged))
-    return 0 if saved and all(item.status == OK for item in items) else 1
+    return 0 if all(item.status == OK for item in items) else 1
 
 
 def _plan(
@@ -125,6 +124,32 @@ def _plan(
         logger.info("Correlation %s was deleted locally. Deleting rule", rule_id)
         items.append(PushItem(rule_id, DELETE, remote[rule_id]))
     return items, unchanged
+
+
+def _validate(client: CorrelationsWriter, items: list[PushItem], max_workers: int) -> None:
+    """Check every rule to create or update with the tenant. Raise ContentError listing the invalid ones.
+
+    An API error (after retries) stops the push too: nothing is sent unless every rule was checked.
+    """
+    if not items:
+        return
+    batches = [items[start : start + VERIFY_MAX_RULES] for start in range(0, len(items), VERIFY_MAX_RULES)]
+    logger.info("Validating %d correlations with the tenant before writing", len(items))
+
+    def check(batch: list[PushItem]) -> list[VerifyResult]:
+        return client.verify_correlations([normalize(item.content) for item in batch])
+
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="validate") as pool:
+        answers = list(pool.map(check, batches))
+    invalid = [
+        f"{item.global_rule_id}: {' '.join(result.details.split())}"
+        for batch, results in zip(batches, answers, strict=True)
+        for item, result in zip(batch, results, strict=True)
+        if result.status == INVALID
+    ]
+    if invalid:
+        count = "1 rule is" if len(invalid) == 1 else f"{len(invalid)} rules are"
+        raise ContentError(f"{count} not valid; fix them (see 'correlations verify'):\n  " + "\n  ".join(invalid))
 
 
 def _difference(local: Mapping[str, Any], remote: Mapping[str, Any]) -> str:
@@ -174,23 +199,6 @@ def _delete_batch(client: CorrelationsWriter, batch: list[PushItem]) -> None:
     for item in batch:
         item.status = OK
         logger.info("Deleted correlation %s", item.global_rule_id)
-
-
-def _save_versions(
-    directory: Path, local: Mapping[str, LocalRule], versions: Mapping[str, str], items: list[PushItem]
-) -> bool:
-    """Record the rules now in sync with the tenant. Rules not pushed keep their old entry, so ``status`` still
-    shows them. Return False when the file cannot be written."""
-    failed = {item.global_rule_id for item in items if item.status != OK}
-    hashes = {rule_id: rule_hash(rule.content) for rule_id, rule in local.items() if rule_id not in failed}
-    hashes |= {rule_id: versions[rule_id] for rule_id in failed if rule_id in versions}
-    try:
-        if write_version_hashes(directory, hashes):
-            logger.info("Updated %s; commit it with the rule files", VERSIONS_FILE)
-    except OSError as exc:
-        logger.error("The tenant was updated, but %s could not be written: %s", directory / VERSIONS_FILE, exc)
-        return False
-    return True
 
 
 def _print_report(items: list[PushItem]) -> None:

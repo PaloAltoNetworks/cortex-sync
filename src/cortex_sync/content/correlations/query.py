@@ -24,7 +24,13 @@ from pathlib import Path
 from typing import Any
 
 from cortex_sync.common.exceptions import ContentError, CortexSyncError
-from cortex_sync.content.correlations.files import current_umask, read_rule_file, shown_path
+from cortex_sync.content.correlations.files import (
+    current_umask,
+    find_rule_file,
+    not_found_hint,
+    read_rule_file,
+    shown_path,
+)
 from cortex_sync.core.cortex_api.client import CortexClient
 
 logger = logging.getLogger(__name__)
@@ -43,15 +49,19 @@ def run_rule_query(
     timeframe: Mapping[str, int],
     range_text: str,
     *,
+    directory: Path = Path(),
     output: Path | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> int:
     """Run the XQL of ``file`` over ``timeframe`` (the API's ``from``/``to`` or ``relativeTime``, in milliseconds).
 
+    A bare file name that is not in the current folder is taken from ``directory`` (the rules folder; the CLI passes
+    ``correlations_dir``).
     ``range_text`` describes the range for the user. Return the exit code (0).
     """
+    given, file = file, find_rule_file(file, directory)
     if not file.exists():
-        raise ContentError(f"Rule file not found: {file}")
+        raise ContentError(f"Rule file not found: {given}{not_found_hint(given, directory)}")
     rule = read_rule_file(file)
     query = rule.content.get("xql_query")
     if not isinstance(query, str) or not query.strip():

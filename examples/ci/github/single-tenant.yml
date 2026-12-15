@@ -1,0 +1,58 @@
+# cortex-sync with one tenant on GitHub Actions. Copy to .github/workflows/cortex-sync.yml.
+#
+# Pull request: verify every rule with the tenant. Merge to main: verify, show the changes, then push.
+#
+# Settings > Secrets and variables > Actions: add three secrets
+#   XSIAM_URL          <XSIAM API URL>
+#   XSIAM_API_KEY_ID   the API key ID
+#   XSIAM_API_KEY      the API key
+# Or put them in an environment (Settings > Environments) and add "environment: <name>" to both jobs; give
+# that environment a deployment branch rule to limit who can use the key.
+# Pull requests from forks get no secrets.
+# The secrets are given to the cortex-sync step only, not to checkout, setup-python or pip install.
+# The rules are in ./correlations; set CORTEX_SYNC_CORRELATIONS_DIR for another folder.
+
+name: cortex-sync
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  verify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Replace <tag> with a release tag or commit SHA of cortex-sync.
+      - run: pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git@<tag>"
+      - name: Verify rules
+        env:
+          CORTEX_SYNC_XSIAM_URL: ${{ secrets.XSIAM_URL }}
+          CORTEX_SYNC_API_KEY_ID: ${{ secrets.XSIAM_API_KEY_ID }}
+          CORTEX_SYNC_API_KEY: ${{ secrets.XSIAM_API_KEY }}
+        run: cortex-sync correlations verify --all
+
+  deploy:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    concurrency: cortex-sync-deploy  # one push at a time
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git@<tag>"
+      - name: Push rules
+        env:
+          CORTEX_SYNC_XSIAM_URL: ${{ secrets.XSIAM_URL }}
+          CORTEX_SYNC_API_KEY_ID: ${{ secrets.XSIAM_API_KEY_ID }}
+          CORTEX_SYNC_API_KEY: ${{ secrets.XSIAM_API_KEY }}
+        run: |
+          cortex-sync correlations verify --all
+          cortex-sync correlations status --detailed
+          cortex-sync correlations push

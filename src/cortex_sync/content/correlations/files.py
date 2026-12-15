@@ -9,9 +9,9 @@ a tenant rule are the same, and whether a file changed since the versions file w
 - Rule files are block-style YAML with a fixed key order (the order the server emits), so Git diffs stay small.
   Multi-line text such as ``xql_query`` is written as a literal block (``|``) and keeps its line breaks.
 - ``rule_id`` and the fields the server sets are never written.
-- The versions file (``.correlations-versions``) maps each ``global_rule_id`` in the folder to the SHA-256 of its
-  normalized content. It records the state last synced with the tenant (after the last pull or push), so
-  ``status`` can tell which files were added, modified or deleted since.
+- The versions file (``.correlations-versions``) maps each ``global_rule_id`` to the SHA-256 of its normalized
+  content, as last pulled from the tenant. Only ``pull`` writes it. ``status`` compares the files with it (added,
+  modified, deleted), and ``push`` deletes from the tenant the rules it lists that have no file.
 """
 
 import hashlib
@@ -169,6 +169,13 @@ def _ordered(rule: Mapping[str, Any]) -> dict[str, Any]:
     return {key: _styled(rule[key]) for key in keys}
 
 
+def blank_rule(template: Mapping[str, Any], global_rule_id: str) -> dict[str, Any]:
+    """The template's fields with every value empty (None), except ``global_rule_id``. Server-set fields are dropped."""
+    blank: dict[str, Any] = dict.fromkeys(normalize(template))
+    blank[GLOBAL_RULE_ID] = global_rule_id
+    return blank
+
+
 def to_yaml(rule: Mapping[str, Any]) -> str:
     """Return the rule as the text of a rule file."""
     stream = io.StringIO()
@@ -182,6 +189,20 @@ def parse_rule_text(text: str) -> Any:  # noqa: ANN401 - whatever the file holds
 
 def is_rule_file(path: Path) -> bool:
     return path.name.endswith(RULE_SUFFIX) and path.is_file()
+
+
+def find_rule_file(path: Path, directory: Path) -> Path:
+    """The rule file ``path`` names: as given when it exists, else, for a bare file name (no folder), the file of that
+    name in ``directory`` (the rules folder) when it exists. Otherwise ``path`` unchanged, for the caller's error."""
+    if path.exists() or path.parent != Path():
+        return path
+    in_rules = directory / path
+    return in_rules if in_rules.exists() else path
+
+
+def not_found_hint(path: Path, directory: Path) -> str:
+    """For an error about a ``path`` that ``find_rule_file`` could not find: where a bare file name was looked for."""
+    return f" (not in the current folder or in {shown_path(directory)})" if path.parent == Path() else ""
 
 
 def yaml_files(directory: Path) -> list[Path]:
@@ -343,7 +364,7 @@ def load_versions(directory: Path) -> dict[str, str]:
 
 
 def compute_changes(local: Mapping[str, LocalRule], versions: Mapping[str, str]) -> dict[str, str]:
-    """Return the local changes since the versions file was written (by pull or push), sorted by ``global_rule_id``.
+    """Return the local changes since the versions file was written (by pull), sorted by ``global_rule_id``.
 
     Each value is ``added`` (a rule file whose ID is not in the versions file), ``modified`` (a rule file whose content
     hash differs from it) or ``deleted`` (an ID in it with no rule file). Formatting-only edits are not changes.

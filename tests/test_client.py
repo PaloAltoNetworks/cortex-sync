@@ -17,7 +17,7 @@ from cortex_sync.core.config import Credentials, InstanceConfig
 from cortex_sync.core.cortex_api import client, endpoints
 from cortex_sync.core.cortex_api.client import CortexClient, build_auth_headers
 
-_API_URL = "https://api-tenant.example.invalid"
+_API_URL = "https://tenant.example.invalid"
 _SECRET = "supersecretvalue" + "s" * 112  # fake key for tests (XSIAM keys are 128 characters)
 _SENTINEL = "ECHOED-HEADER-SENTINEL"
 
@@ -80,7 +80,7 @@ class _FakeSession:
 
 def _client(statuses: dict[str, int]) -> tuple[CortexClient, _FakeSession]:
     """Build a real client whose requests.Session is replaced by the fake (patched at construction)."""
-    instance = InstanceConfig(name="dev", xsiam_url="https://tenant.example.invalid", api_url=_API_URL)
+    instance = InstanceConfig(name="dev", xsiam_url=_API_URL)
     session = _FakeSession(statuses)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(client.requests, "Session", lambda: session)
@@ -103,6 +103,101 @@ def test_auth_errors_use_fixed_message_without_body(status: int, message: str) -
     assert f"(HTTP {status})" in text
     assert _SENTINEL not in text
     assert session.calls == [endpoints.CORRELATIONS_GET]
+
+
+class _EchoSession:
+    """A proxy or server that echoes the request headers back in its reply."""
+
+    def __init__(self, status: int) -> None:
+        self.status = status
+        self.sent: list[dict[str, str]] = []
+
+    def post(self, url: str, *, headers: dict[str, str], **_kwargs: Any) -> requests.Response:  # noqa: ANN401
+        self.sent.append(headers)
+        echoed = json.dumps(headers)
+        body = {"echo": headers, "reply": {"err_msg": echoed, "results": [{"status": "INVALID", "details": echoed}]}}
+        return _response(self.status, json.dumps(body))
+
+
+def _echo_client(status: int, mode: str) -> tuple[CortexClient, _EchoSession]:
+    instance = InstanceConfig(name="dev", xsiam_url=_API_URL)
+    session = _EchoSession(status)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(client.requests, "Session", lambda: session)
+        xsiam = CortexClient(instance, Credentials("42", _SECRET, mode))
+    return xsiam, session
+
+
+@pytest.mark.parametrize("mode", ["standard", "advanced"])
+@pytest.mark.parametrize("status", [400, 404, 500])
+def test_echoed_key_is_redacted_from_errors(status: int, mode: str) -> None:
+    xsiam, session = _echo_client(status, mode)
+
+    with pytest.raises(ApiError) as excinfo:
+        xsiam.post(endpoints.CORRELATIONS_GET, {})
+
+    authorization = session.sent[-1]["Authorization"]
+    shown = str(excinfo.value) + json.dumps(excinfo.value.body)
+    assert _SECRET not in shown
+    assert authorization not in shown
+    assert client.REDACTED in shown
+    assert "42" in shown  # the key ID is not secret
+
+
+def test_html_reply_says_to_use_the_api_url_without_showing_the_page() -> None:
+    """The web console host answers 200 with an HTML page."""
+    page = f"<html><title>Cortex XSIAM</title>{_SENTINEL}</html>"
+    response = _response(200, page)
+    response.headers["Content-Type"] = "text/html; charset=utf-8"
+
+    class _Console:
+        def post(self, _url: str, **_kwargs: Any) -> requests.Response:  # noqa: ANN401
+            return response
+
+    instance = InstanceConfig(name="dev", xsiam_url=_API_URL)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(client.requests, "Session", _Console)
+        xsiam = CortexClient(instance, Credentials("42", _SECRET, "standard"))
+
+    with pytest.raises(ApiError) as excinfo:
+        xsiam.get_correlations_page(0, 100)
+
+    message = str(excinfo.value)
+    assert message == (
+        f"{endpoints.CORRELATIONS_GET} (HTTP 200): the reply is not JSON (text/html): xsiam_url must be the Public "
+        "API URL (Settings > Configurations > API Keys > Copy API URL), not the web console URL"
+    )
+    assert _SENTINEL not in message
+
+
+@pytest.mark.parametrize("mode", ["standard", "advanced"])
+def test_echoed_key_is_redacted_from_successful_replies(mode: str) -> None:
+    """A 200 reply's text reaches the user too (verify details, XQL results), so it is redacted as well."""
+    xsiam, session = _echo_client(200, mode)
+
+    [result] = xsiam.verify_correlations([{"global_rule_id": "r1"}])
+
+    assert _SECRET not in result.details
+    assert session.sent[-1]["Authorization"] not in result.details
+    assert client.REDACTED in result.details
+
+
+def test_echoed_key_never_reaches_the_cli_output(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("CORTEX_SYNC_XSIAM_URL", "https://tenant.example.invalid")
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "42")
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY", _SECRET)
+    monkeypatch.setenv("LOGGING_LEVEL", "DEBUG")
+    monkeypatch.setattr(client.requests, "Session", lambda: _EchoSession(500))
+    monkeypatch.setattr(client.time, "sleep", lambda _seconds: None)
+
+    code = main(["config", "check"])
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert _SECRET not in captured.out + captured.err
+    assert client.REDACTED in captured.err
 
 
 @pytest.mark.parametrize(
@@ -156,7 +251,7 @@ class _SequenceSession:
 def _sequence_client(
     responses: list[requests.Response], monkeypatch: pytest.MonkeyPatch
 ) -> tuple[CortexClient, _SequenceSession, list[float]]:
-    instance = InstanceConfig(name="dev", xsiam_url="https://tenant.example.invalid", api_url=_API_URL)
+    instance = InstanceConfig(name="dev", xsiam_url=_API_URL)
     session = _SequenceSession(responses)
     sleeps: list[float] = []
     monkeypatch.setattr(client.requests, "Session", lambda: session)
@@ -226,7 +321,7 @@ def test_config_check_prints_key_id_but_never_key(
     config = tmp_path / "cortex-sync.ini"
     config.write_text(
         "[instance:dev]\nxsiam_url = https://tenant.example.invalid\n"
-        f"api_url = {_API_URL}\n[content]\ncorrelations_dir = ./content/correlations\n",
+        "[content]\ncorrelations_dir = ./content/correlations\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "42")
@@ -283,7 +378,7 @@ def test_verify_sends_rules_as_request_data(monkeypatch: pytest.MonkeyPatch) -> 
             return _verify_reply({"global_rule_id": "a", "status": "VALID", "details": "Rule is valid"})
 
     monkeypatch.setattr(client.requests, "Session", _Recorder)
-    instance = InstanceConfig(name="dev", xsiam_url="https://tenant.example.invalid", api_url=_API_URL)
+    instance = InstanceConfig(name="dev", xsiam_url=_API_URL)
 
     CortexClient(instance, Credentials("42", _SECRET, "standard")).verify_correlations([{"global_rule_id": "a"}])
 
@@ -360,8 +455,9 @@ def _check(
     key: str | None,
 ) -> tuple[int, str, list[str]]:
     config = tmp_path / "cortex-sync.ini"
-    config.write_text(f"[instance:prod]\nxsiam_url = https://tenant.example.invalid\napi_url = {_API_URL}\n")
+    config.write_text("[instance:prod]\nxsiam_url = https://tenant.example.invalid\n")
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CORTEX_SYNC_CONFIG", "cortex-sync.ini")
     monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "42")
     monkeypatch.setenv("CORTEX_SYNC_API_KEY", _SECRET)
     monkeypatch.setenv("CORTEX_SYNC_AUTH_MODE", configured)

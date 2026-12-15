@@ -27,7 +27,9 @@ from cortex_sync.common.exceptions import ApiError, ContentError
 from cortex_sync.content.correlations.files import (
     GLOBAL_RULE_ID,
     copy_hint,
+    find_rule_file,
     normalize,
+    not_found_hint,
     read_rule_file,
     shown_path,
     warn_if_misnamed,
@@ -70,7 +72,7 @@ def verify_rule_files(
 ) -> int:
     """Verify ``files``, or every rule file in ``directory`` when ``files`` is empty. Return the exit code (0 or 1)."""
     paths = _select(directory, files)
-    items = [_load(path) for path in paths]
+    items = [_load(path, directory) for path in paths]
     _check_duplicates(items)
     to_send = [item for item in items if item.content is not None]
 
@@ -92,7 +94,10 @@ def verify_rule_files(
 
 
 def _select(directory: Path, files: Sequence[Path]) -> list[Path]:
-    """The files to verify, each once, in the order given (``--all``: sorted by name)."""
+    """The files to verify, each once, in the order given (``--all``: sorted by name).
+
+    A bare file name that is not in the current folder is taken from the rules folder (``find_rule_file``).
+    """
     if not files:
         found = yaml_files(directory)
         if not found:
@@ -100,7 +105,8 @@ def _select(directory: Path, files: Sequence[Path]) -> list[Path]:
         return found
     seen: set[Path] = set()
     unique = []
-    for path in files:
+    for given in files:
+        path = find_rule_file(given, directory)
         key = path.resolve()
         if key not in seen:
             seen.add(key)
@@ -108,9 +114,9 @@ def _select(directory: Path, files: Sequence[Path]) -> list[Path]:
     return unique
 
 
-def _load(path: Path) -> VerifyItem:
+def _load(path: Path, directory: Path) -> VerifyItem:
     if not path.exists():
-        return VerifyItem(path, status=FAILED, details="file not found")
+        return VerifyItem(path, status=FAILED, details=f"file not found{not_found_hint(path, directory)}")
     try:
         rule = read_rule_file(path)
     except ContentError as exc:

@@ -10,6 +10,7 @@ own HTTP session.
 """
 
 import hashlib
+import json
 import logging
 import secrets
 import string
@@ -46,6 +47,7 @@ _GLOBAL_RULE_ID = "global_rule_id"
 _STREAM_CHUNK_BYTES = 64 * 1024
 VERIFY_MAX_RULES = 10  # the server's limit per correlations/verify call
 VALID, INVALID = "VALID", "INVALID"
+REDACTED = "[REDACTED]"
 
 
 @dataclass(frozen=True)
@@ -158,16 +160,15 @@ class CortexClient:
         answered, because the change may already be applied. Calls that are safe to send twice (insert and delete by
         ``global_rule_id``) are not marked mutating.
         """
-        url = f"{self._instance.api_url}{endpoint}"
+        url = f"{self._instance.xsiam_url}{endpoint}"
         body = {"request_data": request_data}
         last_error = "no attempt made"
         for attempt in range(1, _MAX_ATTEMPTS + 1):
             delay = _BACKOFF_SECONDS * attempt
-            logger.debug("POST %s (attempt %d/%d)", url, attempt, _MAX_ATTEMPTS)
+            logger.debug("POST %s (attempt %d/%d)", endpoint, attempt, _MAX_ATTEMPTS)  # never the URL
+            headers = build_auth_headers(self._credentials)
             try:
-                response = self._session.post(
-                    url, json=body, headers=build_auth_headers(self._credentials), timeout=_REQUEST_TIMEOUT_SECONDS
-                )
+                response = self._session.post(url, json=body, headers=headers, timeout=_REQUEST_TIMEOUT_SECONDS)
             except requests.ConnectionError as exc:
                 last_error = f"connection error: {type(exc).__name__}"
             except requests.Timeout:
@@ -185,7 +186,7 @@ class CortexClient:
                 elif response.status_code in _RETRY_STATUS and not mutating:
                     last_error = f"HTTP {response.status_code}"
                 else:
-                    return self._parse(endpoint, response)
+                    return self._parse(endpoint, response, self._secrets(headers))
             if attempt < _MAX_ATTEMPTS:
                 logger.debug("Retrying %s in %.1fs (%s)", endpoint, delay, last_error)
                 time.sleep(delay)
@@ -312,11 +313,12 @@ class CortexClient:
         """
         endpoint = endpoints.XQL_GET_RESULTS_STREAM
         body = {"request_data": {"stream_id": stream_id, "is_gzip_compressed": False}}
+        headers = build_auth_headers(self._credentials)
         try:
             response = self._session.post(
-                f"{self._instance.api_url}{endpoint}",
+                f"{self._instance.xsiam_url}{endpoint}",
                 json=body,
-                headers=build_auth_headers(self._credentials),
+                headers=headers,
                 timeout=_REQUEST_TIMEOUT_SECONDS,
                 stream=True,
             )
@@ -324,7 +326,7 @@ class CortexClient:
             raise ApiError(f"request failed: {type(exc).__name__}", endpoint=endpoint) from exc
         with response:
             if response.status_code >= 400:
-                self._parse(endpoint, response)  # raises ApiError with a clear message
+                self._parse(endpoint, response, self._secrets(headers))  # raises ApiError with a clear message
             rows = 0
             ends_with_newline = True
             try:
@@ -354,11 +356,17 @@ class CortexClient:
             return endpoints.CORRELATIONS_GET
         return endpoints.API_KEYS_VALIDATE
 
+    def _secrets(self, headers: Mapping[str, str]) -> tuple[str, ...]:
+        """Never shown: the key, and the ``Authorization`` value sent (the key itself, or its per-request hash)."""
+        return tuple({self._credentials.api_key, headers["Authorization"]})
+
     @staticmethod
-    def _parse(endpoint: str, response: requests.Response) -> Any:  # noqa: ANN401
+    def _parse(endpoint: str, response: requests.Response, hidden: Sequence[str]) -> Any:  # noqa: ANN401
         """Return the JSON body, or raise ApiError. Partial-success bodies (HTTP 207) are returned.
 
-        401 and 403 get a fixed message without the response body, so nothing the server echoes reaches stderr.
+        Every reply is read through here, so ``hidden`` values (see ``_secrets``) are replaced in the raw text before
+        anything else sees it: a proxy or server that echoes the request headers cannot put the key in a message,
+        a verify result or an output file. 401 and 403 get a fixed message without the response body.
         """
         if response.status_code == 401:
             raise ApiError(
@@ -372,18 +380,28 @@ class CortexClient:
                 endpoint=endpoint,
                 status_code=403,
             )
+        text = response.text
+        for value in hidden:
+            text = text.replace(value, REDACTED)
         if response.status_code >= 400:
             try:
-                body = response.json()
+                body = json.loads(text)
             except ValueError:
                 body = None
             raise ApiError(
-                response.text.strip()[:500] or response.reason,
+                text.strip()[:500] or response.reason,
                 endpoint=endpoint,
                 status_code=response.status_code,
                 body=body,
             )
         try:
-            return response.json()
+            return json.loads(text)
         except ValueError:
-            raise ApiError("response is not valid JSON", endpoint=endpoint, status_code=response.status_code) from None
+            # A web page (the console host, a login or proxy page) answers 200 with HTML. Never show the body.
+            content_type = response.headers.get("Content-Type", "").split(";")[0].strip() or "no Content-Type"
+            raise ApiError(
+                f"the reply is not JSON ({content_type}): xsiam_url must be the Public API URL "
+                "(Settings > Configurations > API Keys > Copy API URL), not the web console URL",
+                endpoint=endpoint,
+                status_code=response.status_code,
+            ) from None

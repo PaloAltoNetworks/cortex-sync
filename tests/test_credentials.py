@@ -18,9 +18,7 @@ _GOOD_KEY = "Ab3" * 42 + "Cd"  # 128 letters and digits, like every XSIAM key
 
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.chdir(tmp_path)
-    for name in ("CORTEX_SYNC_API_KEY_ID", "CORTEX_SYNC_API_KEY", "CORTEX_SYNC_AUTH_MODE", "CORTEX_SYNC_INSTANCE"):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)  # conftest removes every CORTEX_SYNC_* variable
 
 
 def _config_with_file(tmp_path: Path, api_key_id: object, api_key: str) -> Path:
@@ -29,7 +27,7 @@ def _config_with_file(tmp_path: Path, api_key_id: object, api_key: str) -> Path:
     credentials.chmod(0o600)
     config = tmp_path / "cortex-sync.ini"
     config.write_text(
-        "[credentials]\ncredentials_file = api.json\n[instance:prod]\nxsiam_url = https://t.example.invalid\n",
+        "[instance:prod]\nxsiam_url = https://t.example.invalid\ncredentials_file = api.json\n",
         encoding="utf-8",
     )
     return config
@@ -75,7 +73,7 @@ def test_environment_keys_are_checked_too(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "7")
     monkeypatch.setenv("CORTEX_SYNC_API_KEY", "short")
 
-    with pytest.raises(ConfigError, match=r"from CORTEX_SYNC_API_KEY_ID/CORTEX_SYNC_API_KEY: it has 5 characters"):
+    with pytest.raises(ConfigError, match=r"from CORTEX_SYNC_API_KEY: it has 5 characters"):
         load_config(config, None)
 
 
@@ -84,7 +82,7 @@ def test_config_check_reports_the_length_without_calling_the_tenant(
 ) -> None:
     _config_with_file(tmp_path, "1", _GOOD_KEY + "Z")
 
-    code = main(["config", "check"])
+    code = main(["-c", "cortex-sync.ini", "config", "check"])
 
     captured = capsys.readouterr()
     assert code == 1

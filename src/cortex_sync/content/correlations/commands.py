@@ -1,7 +1,7 @@
 # Copyright 2026 Palo Alto Networks, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Correlations CLI verbs: ``pull``, ``status``, ``push``, ``verify`` and ``test``."""
+"""Correlations CLI verbs: ``new``, ``pull``, ``status``, ``push``, ``verify`` and ``test``."""
 
 import logging
 import secrets
@@ -9,6 +9,7 @@ import shutil
 import stat
 import tempfile
 import textwrap
+import uuid
 from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
@@ -19,17 +20,22 @@ from cortex_sync.content.correlations.files import (
     GLOBAL_RULE_ID,
     RULE_SUFFIX,
     VERSIONS_FILE,
+    LocalRule,
+    blank_rule,
     check_case_collisions,
     compute_changes,
     current_umask,
-    is_rule_file,
     is_valid_global_rule_id,
     load_local_rules,
     load_versions,
+    read_rule_file,
     rule_file_name,
+    rule_hash,
     same_rule,
+    shown_path,
     to_yaml,
     write_text_atomic,
+    write_version_hashes,
     write_versions,
     yaml_files,
 )
@@ -44,7 +50,7 @@ logger = logging.getLogger(__name__)
 
 type Rule = dict[str, Any]
 
-_MAX_LISTING = 300  # characters of file names shown when --init deletes files that are not rules
+_MAX_LISTING = 300  # characters of file names shown when --init keeps files that are not rules
 
 
 def pull(config: AppConfig, *, init: bool, update: bool) -> None:
@@ -66,8 +72,11 @@ def get_correlations(
 ) -> None:
     """Pull every custom rule into ``directory``.
 
-    ``init`` replaces everything in the folder with the tenant's rules; otherwise rules are created and updated only.
-    Nothing on disk changes until the tenant has been read completely and every check has passed.
+    ``init`` replaces the ``.yaml`` files with the tenant's rules (other files are kept). Otherwise (update) files are
+    created and
+    rewritten from the tenant, and files of rules deleted in the tenant are removed. Either way the versions file is
+    rewritten from the tenant's rules. Nothing on disk changes until the tenant has been read completely and every
+    check has passed.
     ``config_path`` is the config file in use; ``init`` refuses to clear a folder that holds it.
     ``max_workers`` tenant pages are read at the same time.
     """
@@ -76,6 +85,7 @@ def get_correlations(
     if init:
         _check_safe_to_clear(directory, config_path)
     local = {} if init else load_local_rules(directory)
+    versions = {} if init else load_versions(directory)
     remote = get_remote_correlations(client, max_workers=max_workers)
     _check_remote_ids(remote)
     if not remote:
@@ -86,13 +96,14 @@ def get_correlations(
             _init(directory, remote)
         else:
             _update(directory, remote, {rule_id: (lr.path, lr.content) for rule_id, lr in local.items()})
-            _refresh_versions(directory)
+            _remove_deleted(remote, local, versions)
+            _write_pulled_versions(directory, remote, versions)
     except OSError as exc:
         raise ContentError(f"Cannot write rule files in {directory}: {exc}") from exc
 
 
 def _check_safe_to_clear(directory: Path, config_path: Path | None) -> None:
-    """``--init`` deletes everything in the folder; refuse when that would delete more than rule files.
+    """``--init`` deletes the ``.yaml`` files in the folder; refuse when those may not be rule files.
 
     Refused: a filesystem root, the home folder, a folder that holds (at any depth) the config file in use, and a
     folder with a ``.git`` entry (a repository root). This catches a ``correlations_dir`` set to ``.`` or ``..``.
@@ -110,7 +121,7 @@ def _check_safe_to_clear(directory: Path, config_path: Path | None) -> None:
     if reason is not None:
         raise ContentError(
             f"Refusing to clear {target} for pull --init: {reason}. Set correlations_dir in [content] to a folder "
-            "used only for correlation rules, e.g. ./content/correlations"
+            "used only for correlation rules, e.g. ./correlations"
         )
 
 
@@ -128,29 +139,60 @@ def _check_remote_ids(remote: list[Rule]) -> None:
 
 
 def _init(directory: Path, remote: list[Rule]) -> None:
-    """Replace the folder and everything in it (rule files, the versions file, other files, subfolders) with the
-    tenant's rules and a new versions file.
+    """Replace the ``.yaml`` files and the versions file with the tenant's rules and a new versions file.
 
-    The new folder is built next to the old one, then swapped in with two renames; if the swap fails the old folder
-    is put back. So a failure at any point leaves the folder as it was. Symlinks inside the old folder are removed,
-    never followed. When ``directory`` is itself a symlink, the folder it points to is replaced.
+    Everything else in the folder (other files, subfolders, symlinks) is kept, with a warning that lists it.
+    The new folder is built next to the old one, the kept entries are moved into it, then it is swapped in with two
+    renames. If anything fails, the kept entries are moved back and the old folder is put back, so the folder is left
+    as it was. Symlinks are moved or removed, never followed. When ``directory`` is itself a symlink, the folder it
+    points to is replaced.
     """
     target = directory.resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=target.parent, prefix=f".{target.name}-new-"))
+    moved: list[Path] = []  # kept entries now in staging, to move back if the swap does not happen
     try:
         dump_correlations(target, [(staging / rule_file_name(rule[GLOBAL_RULE_ID]), rule) for rule in remote])
-        _refresh_versions(staging)
+        write_versions(staging, remote)
         if target.is_dir():
-            _warn_about_other_entries(target)
+            others = _other_entries(target)
+            _warn_about_other_entries(target, others)
             staging.chmod(stat.S_IMODE(target.stat().st_mode))  # keep the folder's permissions
+            for path in others:  # no name clash: staging holds only <id>.yaml files and the versions file
+                path.rename(staging / path.name)
+                moved.append(path)
             _swap(target, staging)
+            moved.clear()
         else:
             staging.chmod(0o777 & ~current_umask())
             staging.rename(target)
     finally:
-        if staging.exists():
+        if _move_back(staging, moved) and staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
+
+
+def _other_entries(directory: Path) -> list[Path]:
+    """Entries ``--init`` keeps: everything except ``*.yaml`` files (and symlinks, never followed) and the versions
+    file. Subfolders are kept even when their name ends with ``.yaml``."""
+    return [
+        path
+        for path in sorted(directory.iterdir())
+        if path.name != VERSIONS_FILE
+        and not (path.name.endswith(RULE_SUFFIX) and (path.is_symlink() or not path.is_dir()))
+    ]
+
+
+def _move_back(staging: Path, moved: list[Path]) -> bool:
+    """Move kept entries back from ``staging`` after a failure. False (and keep ``staging``) if one cannot be moved."""
+    stuck = []
+    for path in reversed(moved):
+        try:
+            (staging / path.name).rename(path)
+        except OSError:
+            stuck.append(path.name)
+    if stuck:
+        logger.error("Could not move %s back to %s; they are in %s", ", ".join(stuck), moved[0].parent, staging)
+    return not stuck
 
 
 def _swap(target: Path, staging: Path) -> None:
@@ -168,17 +210,17 @@ def _swap(target: Path, staging: Path) -> None:
         logger.warning("Rule files were replaced, but the old folder %s could not be deleted: %s", old, exc)
 
 
-def _warn_about_other_entries(directory: Path) -> None:
-    others = [path for path in sorted(directory.iterdir()) if not is_rule_file(path) and path.name != VERSIONS_FILE]
-    if not others:
+def _warn_about_other_entries(directory: Path, others: list[Path]) -> None:
+    """Name the kept files that are not rules. Hidden files (``.name``) and folders are kept without a mention."""
+    files = [path for path in others if not path.name.startswith(".") and (path.is_symlink() or not path.is_dir())]
+    if not files:
         return
-    shown = ", ".join(path.name + ("/" if path.is_dir() and not path.is_symlink() else "") for path in others)
     logger.warning(
-        "Deleting %d files and folders in %s that are not %s rule files: %s",
-        len(others),
+        "Keeping %d files in %s that are not %s rule files: %s",
+        len(files),
         directory,
         RULE_SUFFIX,
-        textwrap.shorten(shown, width=_MAX_LISTING, placeholder=" ..."),
+        textwrap.shorten(", ".join(path.name for path in files), width=_MAX_LISTING, placeholder=" ..."),
     )
 
 
@@ -228,19 +270,60 @@ def dump_correlations(directory: Path, writes: list[tuple[Path, Rule]]) -> None:
         write_text_atomic(path, to_yaml(rule))
 
 
-def _refresh_versions(directory: Path) -> None:
-    """Rebuild the versions file from the rule files now in the folder."""
-    rules = [local.content for local in load_local_rules(directory, warn=False).values()]  # warned when loaded first
-    if write_versions(directory, rules):
-        logger.debug("Updated the versions file for %d rules", len(rules))
+def _remove_deleted(remote: list[Rule], local: Mapping[str, LocalRule], versions: Mapping[str, str]) -> None:
+    """Remove the files of rules deleted in the tenant: in the versions file (pulled before) but no longer in the
+    tenant. Files of rules never pulled (new local rules, not in the versions file) are kept."""
+    in_tenant = {str(rule[GLOBAL_RULE_ID]) for rule in remote}
+    gone = sorted(rule_id for rule_id in versions.keys() & local.keys() if rule_id not in in_tenant)
+    for rule_id in gone:
+        logger.info("Rule %s was deleted in the tenant; removing %s", rule_id, local[rule_id].path.name)
+        local[rule_id].path.unlink()
 
 
-def status(config: AppConfig, *, detailed: bool = False) -> None:
-    """Print how many local rules were added, modified and deleted since the last pull or push. No API call.
+def _write_pulled_versions(directory: Path, remote: list[Rule], versions: Mapping[str, str]) -> None:
+    """Record the tenant's rules. IDs already in the versions file but no longer in the tenant stay (with their old
+    hash) until the next ``pull --init``: their files are gone, so ``status`` lists them as deleted and a push to
+    another tenant (dev to prod) deletes them there too."""
+    hashes = {str(rule[GLOBAL_RULE_ID]): rule_hash(rule) for rule in remote}
+    kept = {rule_id: digest for rule_id, digest in versions.items() if rule_id not in hashes}
+    if write_version_hashes(directory, kept | hashes):
+        logger.debug("Updated the versions file: %d tenant rules, %d deleted in the tenant", len(hashes), len(kept))
+
+
+def new(directory: Path) -> None:
+    """Create ``<new uuid>.yaml`` in ``directory`` with the fields of the first readable rule file, every value empty
+    except the new ``global_rule_id``. Does nothing (and suggests ``pull --init``) when there is no rule file to copy.
+    Needs no tenant: no instance, URL, key or API call."""
+    template = None
+    for path in yaml_files(directory):
+        try:
+            template = read_rule_file(path)
+            break
+        except ContentError as exc:
+            logger.warning("Skipping %s as a template: %s", path.name, exc)
+    if template is None:
+        logger.info(
+            "No rule files in %s to copy the fields from; run 'cortex-sync correlations pull --init' first",
+            shown_path(directory),
+        )
+        return
+    rule_id = str(uuid.uuid4())
+    target = directory / rule_file_name(rule_id)
+    if target.exists():  # a UUID v4 clash: practically impossible, but never overwrite
+        raise ContentError(f"{shown_path(target)} already exists; run the command again")
+    try:
+        write_text_atomic(target, to_yaml(blank_rule(template.content, rule_id)))
+    except OSError as exc:
+        raise ContentError(f"Cannot write {shown_path(target)}: {exc}") from exc
+    logger.info("Created new rule template file %s", shown_path(target))
+
+
+def status(directory: Path, *, detailed: bool = False) -> None:
+    """Print how many local rules in ``directory`` were added, modified and deleted since the last pull.
 
     Compares the rule files with the versions file. ``detailed`` also lists each changed ``global_rule_id``.
+    Needs no tenant: no instance, URL, key or API call.
     """
-    directory = config.content.correlations_dir
     local = load_local_rules(directory)
     if local and not (directory / VERSIONS_FILE).exists():
         logger.warning("%s not found in %s; every rule counts as added", VERSIONS_FILE, directory)
@@ -296,4 +379,6 @@ def test(
 ) -> int:
     """Run a rule's XQL over a time range, without saving anything in the tenant. Return 0 when the query ran."""
     client = CortexClient(config.instance, config.credentials)
-    return run_rule_query(client, file, timeframe, range_text, output=output, timeout=timeout)
+    return run_rule_query(
+        client, file, timeframe, range_text, directory=config.content.correlations_dir, output=output, timeout=timeout
+    )

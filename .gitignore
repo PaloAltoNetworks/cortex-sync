@@ -1,5 +1,6 @@
-README, LICENSE or .gitignore# Local config and secrets
+# Local config and secrets
 cortex-sync.ini
+!examples/**/cortex-sync.ini
 *api_key*.json
 .env
 .env.*

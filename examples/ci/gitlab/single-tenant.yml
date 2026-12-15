@@ -1,0 +1,37 @@
+# cortex-sync with one tenant on GitLab CI/CD. Copy to .gitlab-ci.yml.
+#
+# Merge request: verify every rule with the tenant. Merge to main: verify, show the changes, then push.
+#
+# Settings > CI/CD > Variables: add (mask the key ID and the key)
+#   CORTEX_SYNC_XSIAM_URL    <XSIAM API URL>
+#   CORTEX_SYNC_API_KEY_ID   the API key ID
+#   CORTEX_SYNC_API_KEY      the API key
+# GitLab passes them to every job as environment variables. Marking them "Protected" limits them to protected
+# branches, but then merge request pipelines do not get them either.
+# The rules are in ./correlations; set CORTEX_SYNC_CORRELATIONS_DIR for another folder.
+
+image: python:3.12
+
+stages: [verify, deploy]
+
+default:
+  before_script:
+    # Replace <tag> with a release tag or commit SHA of cortex-sync.
+    - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git@<tag>"
+
+verify:
+  stage: verify
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - cortex-sync correlations verify --all
+
+deploy:
+  stage: deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"
+  resource_group: cortex-sync-deploy  # one push at a time
+  script:
+    - cortex-sync correlations verify --all
+    - cortex-sync correlations status --detailed
+    - cortex-sync correlations push

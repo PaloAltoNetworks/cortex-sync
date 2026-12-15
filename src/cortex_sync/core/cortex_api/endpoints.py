@@ -3,7 +3,7 @@
 
 """Public API endpoint paths, kept in one place."""
 
-# Served on the api- host; ``config check`` falls back to CORRELATIONS_GET if it is not served.
+# ``config check`` falls back to CORRELATIONS_GET if it is not served.
 API_KEYS_VALIDATE = "/api_keys/validate/"
 
 CORRELATIONS_GET = "/public_api/v1/correlations/get/"

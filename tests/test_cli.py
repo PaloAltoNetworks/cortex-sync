@@ -32,7 +32,6 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "42")
     monkeypatch.setenv("CORTEX_SYNC_API_KEY", "k" * 128)
-    monkeypatch.delenv("CORTEX_SYNC_INSTANCE", raising=False)
 
 
 @pytest.fixture
@@ -64,7 +63,20 @@ def test_push_without_instance_uses_the_only_instance(tmp_path: Path, run: Runne
     assert [c.instance.name for c in pushed] == ["dev"]
 
 
-def test_push_uses_default_config_file_in_current_directory(
+def test_config_file_from_environment(
+    tmp_path: Path, run: Runner, pushed: list[AppConfig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_config(tmp_path, "dev")
+    monkeypatch.setenv("CORTEX_SYNC_CONFIG", "cortex-sync.ini")
+
+    code, output = run(["correlations", "push"])
+
+    assert code == 0, output
+    assert [c.instance.name for c in pushed] == ["dev"]
+    assert pushed[0].config_path == Path("cortex-sync.ini")
+
+
+def test_cortex_sync_ini_in_the_current_directory_is_read_by_default(
     tmp_path: Path, run: Runner, pushed: list[AppConfig]
 ) -> None:
     _write_config(tmp_path, "dev")
@@ -73,6 +85,66 @@ def test_push_uses_default_config_file_in_current_directory(
 
     assert code == 0, output
     assert [c.instance.name for c in pushed] == ["dev"]
+    assert pushed[0].config_path == Path("cortex-sync.ini")
+
+
+def test_no_config_file_and_no_url_names_the_variable(run: Runner, pushed: list[AppConfig]) -> None:
+    code, output = run(["correlations", "push"])
+
+    assert code == 1
+    assert output.strip() == (
+        "Error: No XSIAM URL: set CORTEX_SYNC_XSIAM_URL, or create ./cortex-sync.ini "
+        "(no config file was found; name another file with -c)"
+    )
+    assert pushed == []
+
+
+def test_status_needs_no_tenant(tmp_path: Path, run: Runner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: status reads only local files, so no URL, key, instance or config file is needed."""
+    monkeypatch.delenv("CORTEX_SYNC_API_KEY_ID")
+    monkeypatch.delenv("CORTEX_SYNC_API_KEY")
+    (tmp_path / "correlations").mkdir()
+    (tmp_path / "correlations" / "a.yaml").write_text("global_rule_id: a\nname: A\n", encoding="utf-8")
+
+    code, output = run(["correlations", "status", "--detailed"])
+
+    assert code == 0, output
+    assert "a  added" in output
+    assert "Added: 1, Modified: 0, Deleted: 0" in output
+
+
+def test_status_with_several_instances_needs_no_choice(
+    tmp_path: Path, run: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CORTEX_SYNC_API_KEY_ID")
+    monkeypatch.delenv("CORTEX_SYNC_API_KEY")
+    config = _write_config(tmp_path, "dev", "prod")  # [content] correlations_dir = ./content/correlations
+    (tmp_path / "content" / "correlations").mkdir(parents=True)
+    (tmp_path / "content" / "correlations" / "b.yaml").write_text("global_rule_id: b\nname: B\n", encoding="utf-8")
+
+    for args in (["correlations", "status"], ["-c", str(config), "correlations", "status"]):
+        code, output = run(args)
+        assert code == 0, output
+        assert "Added: 1, Modified: 0, Deleted: 0" in output
+
+
+def test_status_takes_no_instance(run: Runner) -> None:
+    code, output = run(["correlations", "status", "-i", "prod"])
+
+    assert code == 2
+    assert "unrecognized arguments: -i prod" in output
+
+
+def test_config_option_wins_over_environment(
+    tmp_path: Path, run: Runner, pushed: list[AppConfig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _write_config(tmp_path, "dev")
+    monkeypatch.setenv("CORTEX_SYNC_CONFIG", "missing.ini")
+
+    code, output = run(["-c", str(config), "correlations", "push"])
+
+    assert code == 0, output
+    assert pushed[0].config_path == config
 
 
 @pytest.mark.parametrize(
@@ -115,7 +187,7 @@ def test_config_option_after_the_command(tmp_path: Path, run: Runner, pushed: li
     assert [c.instance.name for c in pushed] == ["dev"]
 
 
-def test_instance_from_environment(
+def test_instance_is_not_read_from_the_environment(
     tmp_path: Path, run: Runner, pushed: list[AppConfig], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = _write_config(tmp_path, "dev", "prod")
@@ -123,21 +195,9 @@ def test_instance_from_environment(
 
     code, output = run(["-c", str(config), "correlations", "push"])
 
-    assert code == 0, output
-    assert [c.instance.name for c in pushed] == ["prod"]
-
-
-def test_instance_option_wins_over_environment(
-    tmp_path: Path, run: Runner, pushed: list[AppConfig], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config = _write_config(tmp_path, "dev", "prod")
-    monkeypatch.setenv("CORTEX_SYNC_INSTANCE", "dev")
-
-    for args in (["-i", "prod", "correlations", "push"], ["correlations", "push", "-i", "prod"]):
-        code, output = run(["-c", str(config), *args])
-        assert code == 0, output
-
-    assert [c.instance.name for c in pushed] == ["prod", "prod"]
+    assert code == 1
+    assert "choose one with --instance" in output
+    assert pushed == []
 
 
 def test_several_instances_without_choice_is_a_clear_error(
@@ -171,7 +231,10 @@ def test_expected_failure_exits_1_with_one_line(tmp_path: Path, run: Runner) -> 
     code, output = run(["-c", str(config), "correlations", "test", "-f", "missing.yaml", *times])
 
     assert code == 1
-    assert output.strip() == "Error: Rule file not found: missing.yaml"
+    assert output.strip().splitlines()[-1] == (
+        "Error: Rule file not found: missing.yaml (not in the current folder or in content/correlations)"
+    )
+    assert "Traceback" not in output
 
 
 @pytest.mark.parametrize(
@@ -245,6 +308,7 @@ _ALL_COMMANDS = (
     "correlations push",
     "correlations verify",
     "correlations test",
+    "correlations new",
     "utils uuid",
 )
 _CONFIG_COMMANDS = tuple(command for command in _ALL_COMMANDS if not command.startswith("utils "))
@@ -267,14 +331,20 @@ def test_help_works_without_config_file(run: Runner, args: list[str], expected: 
     assert expected in output
 
 
+_LOCAL_COMMANDS = ("correlations status", "correlations new")  # no tenant: -c only, no -i
+
+
 @pytest.mark.parametrize("command", ["", *_CONFIG_COMMANDS], ids=["root", *_CONFIG_COMMANDS])
 def test_help_shows_global_flags_last(run: Runner, command: str) -> None:
     code, output = run([*command.split(), "--help"])
 
     assert code == 0, output
     assert "-c, --config PATH" in output
-    assert "-i, --instance NAME" in output
-    assert "only needed when the config file defines more than one" in " ".join(output.split())
+    if command in _LOCAL_COMMANDS:
+        assert "--instance" not in output
+    else:
+        assert "-i, --instance NAME" in output
+        assert "needed when it defines more than one" in " ".join(output.split())
     flags = output.find("\nFlags")
     if flags != -1:
         assert flags < output.index("\nGlobal flags:")
@@ -286,18 +356,20 @@ def test_root_help_lists_every_command_with_getting_started(run: Runner) -> None
     assert code == 0, output
     assert "Getting started:" in output
     assert "cortex-sync correlations pull --init" in output
+    assert ".env" not in output.split("Commands:")[0]
     for command in _ALL_COMMANDS:
         assert f"\n  {command} " in output, command
 
 
-def test_root_help_lists_only_the_main_environment_variables(run: Runner) -> None:
+def test_root_help_has_no_environment_section(run: Runner) -> None:
+    """Environment variables are for CI and documented in README.md; the help points to the config file."""
     code, output = run(["--help"])
 
     assert code == 0, output
-    for name in ("CORTEX_SYNC_API_KEY_ID", "CORTEX_SYNC_API_KEY", "CORTEX_SYNC_AUTH_MODE", "CORTEX_SYNC_INSTANCE"):
-        assert name in output
-    for name in ("CORTEX_SYNC_BATCH_SIZE", "CORTEX_SYNC_MAX_WORKERS", "LOGGING_LEVEL"):
-        assert name not in output
+    assert "Environment:" not in output
+    assert "CORTEX_SYNC_" not in output
+    assert "credentials file for the instance" in output
+    assert "credentials_file = /path/to/prod_api_key.json" in output
     assert "README.md" in output
 
 
@@ -305,7 +377,7 @@ def test_group_help_lists_its_commands(run: Runner) -> None:
     code, output = run(["correlations", "--help"])
 
     assert code == 0, output
-    for command in ("pull", "status", "push", "verify", "test"):
+    for command in ("pull", "status", "push", "verify", "test", "new"):
         assert f"\n  {command} " in output, command
     assert "config check" not in output
 
@@ -321,7 +393,7 @@ def test_command_help_has_examples(run: Runner, command: str) -> None:
 
 @pytest.mark.parametrize(
     ("command", "usage"),
-    [("correlations pull", "(--init | --update)"), ("correlations verify", "(--all | -f FILE ...)")],
+    [("correlations pull", "(--init | --update)"), ("correlations verify", "(-a | -f FILE ...)")],
 )
 def test_help_shows_the_required_choice(run: Runner, command: str, usage: str) -> None:
     code, output = run([*command.split(), "--help"])
@@ -366,8 +438,8 @@ def test_version(run: Runner) -> None:
         (["correlations", "push", "--bogus"], "unrecognized arguments: --bogus"),
         (["correlations", "pull"], "one of the arguments --init --update is required"),
         (["correlations", "pull", "--init", "--update"], "argument --update: not allowed with argument --init"),
-        (["correlations", "verify"], "one of the arguments --all -f/--file is required"),
-        (["correlations", "verify", "--all", "-f", "a.yaml"], "argument -f/--file: not allowed with argument --all"),
+        (["correlations", "verify"], "one of the arguments -a/--all -f/--file is required"),
+        (["correlations", "verify", "--all", "-f", "a.yaml"], "argument -f/--file: not allowed with argument -a/--all"),
         (["correlations", "test", "--start-time", "2026-01-01T00:00:00Z"], "the following arguments are required"),
     ],
     ids=[
@@ -447,28 +519,36 @@ def test_verify_collects_repeated_files(tmp_path: Path, run: Runner, monkeypatch
 
 
 @pytest.mark.parametrize("instance", [None, "prod"], ids=["implicit", "explicit"])
-def test_example_config_loads(instance: str | None) -> None:
+def test_example_config_loads(tmp_path: Path, instance: str | None) -> None:
     """The example defines one tenant (prod), so no instance needs to be chosen."""
     example = Path(__file__).resolve().parent.parent / "cortex-sync.ini.example"
+    key_file = tmp_path / "prod.json"
+    key_file.write_text('{"api_key_id": "1", "api_key": "' + "k" * 128 + '"}', encoding="utf-8")
+    key_file.chmod(0o600)
+    text = example.read_text(encoding="utf-8").replace("<XSIAM API URL>", "https://prod.example.invalid", 1)
+    text = text.replace("/path/to/prod_api_key.json", str(key_file))
+    copy = tmp_path / "cortex-sync.ini"
+    copy.write_text(text, encoding="utf-8")
 
-    config = load_config(example, instance)
+    config = load_config(copy, instance)
 
     assert config.instance.name == "prod"
-    assert config.instance.api_url.startswith("https://api-")
-    assert config.content.correlations_dir == example.parent / "content" / "correlations"
+    assert config.instance.xsiam_url == "https://prod.example.invalid"
+    assert config.content.correlations_dir == tmp_path / "correlations"
+    assert (config.sync.batch_size, config.sync.max_workers) == (10, 5)
 
 
 @pytest.mark.parametrize(
     ("content_section", "expected"),
     [
-        ("", "content/correlations"),
-        ("[content]\n", "content/correlations"),
-        ("[content]\ncorrelations_dir =\n", "content/correlations"),
+        ("", "correlations"),
+        ("[content]\n", "correlations"),
+        ("[content]\ncorrelations_dir =\n", "correlations"),
         ("[content]\ncorrelations_dir = ./my/rules\n", "my/rules"),
     ],
     ids=["no-section", "empty-section", "empty-value", "custom"],
 )
-def test_correlations_dir_defaults_to_content_correlations(tmp_path: Path, content_section: str, expected: str) -> None:
+def test_correlations_dir_defaults_next_to_the_config(tmp_path: Path, content_section: str, expected: str) -> None:
     config_path = tmp_path / "cortex-sync.ini"
     config_path.write_text(_INSTANCE_TEMPLATE.format(name="dev") + content_section, encoding="utf-8")
 

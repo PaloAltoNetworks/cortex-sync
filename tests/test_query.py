@@ -25,7 +25,7 @@ from cortex_sync.core.cortex_api import client as client_module
 from cortex_sync.core.cortex_api import endpoints
 from cortex_sync.core.cortex_api.client import CortexClient
 
-_API_URL = "https://api-tenant.example.invalid"
+_API_URL = "https://tenant.example.invalid"
 _RANGE = {"from": 1_788_220_800_000, "to": 1_788_307_200_000}  # 2026-09-01 .. 2026-09-02 UTC
 _RANGE_TEXT = "2026-09-01T00:00:00Z .. 2026-09-02T00:00:00Z"
 _QUERY = "dataset = xdr_data\n| filter event_type = 1\n"
@@ -120,7 +120,7 @@ def no_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 def _client(tenant: FakeTenant, monkeypatch: pytest.MonkeyPatch) -> CortexClient:
     monkeypatch.setattr(client_module.requests, "Session", lambda: tenant)
-    instance = InstanceConfig(name="prod", xsiam_url="https://tenant.example.invalid", api_url=_API_URL)
+    instance = InstanceConfig(name="prod", xsiam_url=_API_URL)
     return CortexClient(instance, Credentials("1", "k" * 128, "standard"))
 
 
@@ -198,6 +198,35 @@ def test_a_missing_file_stops_before_any_call(tmp_path: Path, monkeypatch: pytes
 
     with pytest.raises(ContentError, match="Rule file not found"):
         run_rule_query(_client(tenant, monkeypatch), tmp_path / "nope.yaml", _RANGE, _RANGE_TEXT)
+
+    assert tenant.calls == []
+
+
+def test_a_bare_file_name_is_taken_from_the_rules_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_sleep: list[float], capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    _rule_file(rules)
+    tenant = FakeTenant(_rows(1))
+
+    run_rule_query(_client(tenant, monkeypatch), Path("okta_mfa.yaml"), _RANGE, _RANGE_TEXT, directory=rules)
+
+    assert "Rule: okta_mfa (rules/okta_mfa.yaml)" in capsys.readouterr().out
+    assert tenant.calls[0][1]["query"] == _QUERY
+
+
+def test_a_missing_bare_name_says_where_it_was_looked_for(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    tenant = FakeTenant([])
+
+    with pytest.raises(
+        ContentError, match=r"^Rule file not found: nope.yaml \(not in the current folder or in rules\)$"
+    ):
+        run_rule_query(
+            _client(tenant, monkeypatch), Path("nope.yaml"), _RANGE, _RANGE_TEXT, directory=tmp_path / "rules"
+        )
 
     assert tenant.calls == []
 
@@ -416,9 +445,9 @@ def test_cli_runs_the_query_and_exits_0(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "1")
     monkeypatch.setenv("CORTEX_SYNC_API_KEY", "k" * 128)
-    monkeypatch.delenv("CORTEX_SYNC_INSTANCE", raising=False)
+    monkeypatch.setenv("CORTEX_SYNC_CONFIG", "cortex-sync.ini")
     (tmp_path / "cortex-sync.ini").write_text(
-        f"[instance:prod]\nxsiam_url = https://tenant.example.invalid\napi_url = {_API_URL}\n", encoding="utf-8"
+        "[instance:prod]\nxsiam_url = https://tenant.example.invalid\n", encoding="utf-8"
     )
     _rule_file(tmp_path)
     monkeypatch.setattr(client_module.requests, "Session", lambda: FakeTenant(_rows(2)))
@@ -427,3 +456,32 @@ def test_cli_runs_the_query_and_exits_0(
 
     assert code == 0, capsys.readouterr()
     assert len((tmp_path / "hits.jsonl").read_text().splitlines()) == 2
+
+
+@pytest.mark.parametrize("flag", ["-f", "--file"])
+def test_cli_takes_a_bare_file_name_from_the_rules_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    no_sleep: list[float],
+    flag: str,
+) -> None:
+    """``okta_mfa.yaml`` is not in the current folder, so it is taken from correlations_dir."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "1")
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY", "k" * 128)
+    (tmp_path / "cortex-sync.ini").write_text(
+        "[instance:prod]\nxsiam_url = https://tenant.example.invalid\n[content]\ncorrelations_dir = rules\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "rules").mkdir()
+    _rule_file(tmp_path / "rules")
+    tenant = FakeTenant(_rows(1))
+    monkeypatch.setattr(client_module.requests, "Session", lambda: tenant)
+
+    code = main(["correlations", "test", flag, "okta_mfa.yaml", "--relative-time", "1h"])
+
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert "Rule: okta_mfa (rules/okta_mfa.yaml)" in out
+    assert tenant.calls[0][1]["query"] == _QUERY

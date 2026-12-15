@@ -6,6 +6,7 @@
 The tenant is a fake page reader (the network edge); everything else is the real code on a temp folder.
 """
 
+import json as _json
 import logging
 import re
 from collections.abc import Callable
@@ -187,7 +188,7 @@ def test_ids_differing_only_in_case_stop(tmp_path: Path) -> None:
 # --- --init --------------------------------------------------------------------------------------------------------
 
 
-def test_init_replaces_everything_in_the_folder(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_init_replaces_yaml_files_and_keeps_the_rest(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     directory = tmp_path / "rules"
     (directory / "notes" / "deeper").mkdir(parents=True)
     (directory / "notes" / "x.yaml").write_text("old\n", encoding="utf-8")
@@ -201,13 +202,37 @@ def test_init_replaces_everything_in_the_folder(tmp_path: Path, caplog: pytest.L
     with caplog.at_level(logging.INFO):
         get_correlations(tenant, directory, init=True)
 
-    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, "a.yaml", "b.yaml", "c.yaml"]
+    assert sorted(path.name for path in directory.iterdir()) == [
+        ".correlations-versions",
+        ".hidden",
+        "README.md",
+        "a.yaml",
+        "b.yaml",
+        "c.yaml",
+        "notes",
+    ]
+    assert (directory / "README.md").read_text(encoding="utf-8") == "readme\n"
+    assert (directory / "notes" / "x.yaml").read_text(encoding="utf-8") == "old\n"  # subfolders are not touched
+    assert (directory / "notes" / "deeper").is_dir()
     assert load_versions(directory) == {r: rule_hash(_rule(r)) for r in ("a", "b", "c")}
     assert sorted(path.name for path in tmp_path.iterdir()) == ["rules"]  # no staging or backup folder left behind
-    assert "Deleting 3 files and folders" in caplog.text
-    assert ".hidden, README.md, notes/" in caplog.text
+    assert "Keeping 1 files in" in caplog.text
+    assert "that are not .yaml rule files: README.md\n" in caplog.text  # no hidden files or folders
+    assert "Deleting" not in caplog.text
     assert "Retrieved a total of 3 correlation rules" in caplog.text
     assert f"Writing 3 rule files to {directory}" in caplog.text
+
+
+def test_init_does_not_warn_about_hidden_files_or_folders(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    directory = tmp_path / "rules"
+    (directory / "notes").mkdir(parents=True)
+    (directory / ".gitkeep").write_text("", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        get_correlations(FakeTenant([_rule("a")]), directory, init=True)
+
+    assert caplog.records == []
+    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, ".gitkeep", "a.yaml", "notes"]
 
 
 def test_init_on_folder_with_only_rule_files_does_not_warn(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -218,10 +243,11 @@ def test_init_on_folder_with_only_rule_files_does_not_warn(tmp_path: Path, caplo
         get_correlations(FakeTenant([_rule("b")]), directory, init=True)
 
     assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, "b.yaml"]
-    assert "Deleting" not in caplog.text
+    assert "Keeping" not in caplog.text
 
 
-def test_init_removes_symlinks_without_following_them(tmp_path: Path) -> None:
+def test_init_never_follows_symlinks(tmp_path: Path) -> None:
+    """A .yaml symlink is removed (the link, not its target); any other symlink is kept as a link."""
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "precious.txt").write_text("keep me\n", encoding="utf-8")
@@ -232,21 +258,44 @@ def test_init_removes_symlinks_without_following_them(tmp_path: Path) -> None:
 
     get_correlations(FakeTenant([_rule("a")]), directory, init=True)
 
-    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, "a.yaml"]
+    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, "a.yaml", "link-to-dir"]
+    assert (directory / "link-to-dir").is_symlink()
+    assert sorted(path.name for path in outside.iterdir()) == ["precious.txt"]
     assert (outside / "precious.txt").read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_init_keeps_a_subfolder_named_like_a_rule_file(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    (directory / "archive.yaml").mkdir(parents=True)
+    (directory / "archive.yaml" / "old.yaml").write_text("old\n", encoding="utf-8")
+
+    get_correlations(FakeTenant([_rule("a")]), directory, init=True)
+
+    assert (directory / "archive.yaml" / "old.yaml").read_text(encoding="utf-8") == "old\n"
+
+
+def test_update_keeps_other_files_too(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("a")]), directory, init=True)
+    (directory / "README.md").write_text("readme\n", encoding="utf-8")
+
+    get_correlations(FakeTenant([_rule("b")]), directory, init=False)
+
+    assert (directory / "README.md").read_text(encoding="utf-8") == "readme\n"
 
 
 def test_init_through_symlinked_folder_keeps_the_link(tmp_path: Path) -> None:
     real = tmp_path / "real-rules"
     real.mkdir()
     (real / "old.txt").write_text("old\n", encoding="utf-8")
+    (real / "old.yaml").write_text(to_yaml(_rule("old")), encoding="utf-8")
     link = tmp_path / "rules"
     link.symlink_to(real, target_is_directory=True)
 
     get_correlations(FakeTenant([_rule("a")]), link, init=True)
 
     assert link.is_symlink()
-    assert sorted(path.name for path in real.iterdir()) == [VERSIONS_FILE, "a.yaml"]
+    assert sorted(path.name for path in real.iterdir()) == [VERSIONS_FILE, "a.yaml", "old.txt"]
 
 
 def test_init_keeps_folder_permissions(tmp_path: Path) -> None:
@@ -284,8 +333,11 @@ def test_init_write_failure_leaves_folder_untouched(tmp_path: Path, monkeypatch:
 
 
 def test_init_swap_failure_puts_the_old_folder_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kept files were moved into the new folder before the swap; a failed swap moves them back."""
     directory = tmp_path / "rules"
-    directory.mkdir()
+    (directory / "notes").mkdir(parents=True)
+    (directory / "notes" / "n.txt").write_text("note\n", encoding="utf-8")
+    (directory / "README.md").write_text("readme\n", encoding="utf-8")
     (directory / "old.yaml").write_text(to_yaml(_rule("old")), encoding="utf-8")
     before = _snapshot(directory)
     real_rename = Path.rename
@@ -387,7 +439,7 @@ def test_init_with_thousands_of_rules(tmp_path: Path) -> None:
 # --- --update ------------------------------------------------------------------------------------------------------
 
 
-def test_update_creates_rewrites_and_skips_and_deletes_nothing(tmp_path: Path) -> None:
+def test_update_creates_rewrites_skips_and_keeps_local_only_files(tmp_path: Path) -> None:
     directory = tmp_path / "rules"
     directory.mkdir()
     (directory / "my-name.yaml").write_text(to_yaml(_rule("changed", severity="SEV_020_LOW")), encoding="utf-8")
@@ -401,7 +453,40 @@ def test_update_creates_rewrites_and_skips_and_deletes_nothing(tmp_path: Path) -
     assert _yaml_names(directory) == ["local-only.yaml", "my-name.yaml", "new.yaml", "same.yaml"]
     assert parse_rule_text((directory / "my-name.yaml").read_text(encoding="utf-8"))["severity"] == "SEV_040_HIGH"
     assert (directory / "same.yaml").stat().st_mtime_ns == same_mtime
-    assert set(load_versions(directory)) == {"changed", "same", "new", "local-only"}
+    # The versions file records the tenant, so a rule file never pulled stays "added" for status.
+    assert load_versions(directory) == {r: rule_hash(_rule(r)) for r in ("changed", "same", "new")}
+
+
+def test_update_removes_files_of_rules_deleted_in_the_tenant(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("keep"), _rule("gone")]), directory, init=True)
+    (directory / "new-local.yaml").write_text(to_yaml(_rule("new-local")), encoding="utf-8")
+
+    get_correlations(FakeTenant([_rule("keep")]), directory, init=False)
+
+    assert _yaml_names(directory) == ["keep.yaml", "new-local.yaml"]  # a rule never pulled is not touched
+    # The deleted ID stays in the versions file, so status shows it deleted and a push to another tenant deletes it.
+    assert load_versions(directory) == {"keep": rule_hash(_rule("keep")), "gone": rule_hash(_rule("gone"))}
+
+
+def test_update_recreates_a_file_deleted_locally(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("a")]), directory, init=True)
+    (directory / "a.yaml").unlink()
+
+    get_correlations(FakeTenant([_rule("a")]), directory, init=False)
+
+    assert _yaml_names(directory) == ["a.yaml"]
+
+
+def test_init_forgets_rules_deleted_in_the_tenant(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("keep"), _rule("gone")]), directory, init=True)
+    get_correlations(FakeTenant([_rule("keep")]), directory, init=False)
+
+    get_correlations(FakeTenant([_rule("keep")]), directory, init=True)
+
+    assert load_versions(directory) == {"keep": rule_hash(_rule("keep"))}
 
 
 def test_second_update_changes_no_file(tmp_path: Path) -> None:
@@ -610,13 +695,9 @@ def test_versions_file_tracks_update(tmp_path: Path) -> None:
 class _FakeResponse:
     def __init__(self, body: dict[str, Any], status_code: int = 200) -> None:
         self.status_code = status_code
-        self._body = body
         self.headers: dict[str, str] = {}
-        self.text = ""
+        self.text = _json.dumps(body)
         self.reason = "OK"
-
-    def json(self) -> dict[str, Any]:
-        return self._body
 
 
 class _FakeSession:
@@ -641,11 +722,11 @@ def test_cli_pull_init_end_to_end(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "42")
     monkeypatch.setenv("CORTEX_SYNC_API_KEY", "k" * 128)
-    monkeypatch.delenv("CORTEX_SYNC_INSTANCE", raising=False)
+    monkeypatch.setenv("CORTEX_SYNC_CONFIG", "cortex-sync.ini")
+    monkeypatch.setenv("CORTEX_SYNC_MAX_WORKERS", "1")  # one page at a time, so the exact calls are known
     (tmp_path / "cortex-sync.ini").write_text(
         "[instance:dev]\nxsiam_url = https://dev.example.invalid\n"
-        "[content]\ncorrelations_dir = ./content/correlations\n"
-        "[sync]\nmax_workers = 1\n",  # one page at a time, so the exact calls are known
+        "[content]\ncorrelations_dir = ./content/correlations\n",
         encoding="utf-8",
     )
     session = _FakeSession([_rule(f"r{i:03d}") for i in range(150)])
@@ -661,9 +742,9 @@ def test_cli_pull_init_end_to_end(
         {"search_from": 0, "search_to": 100},
         {"search_from": 100, "search_to": 200},
     ]
-    assert "INFO | get_correlations | Attempting to pull correlations from XSIAM" in captured.err
-    assert "INFO | get_remote_correlations | Retrieved a total of 150 correlation rules" in captured.err
-    assert "INFO | dump_correlations | Writing 150 rule files to" in captured.err
+    assert "INFO | Attempting to pull correlations from XSIAM" in captured.err
+    assert "INFO | Retrieved a total of 150 correlation rules" in captured.err
+    assert "INFO | Writing 150 rule files to" in captured.err
 
 
 def test_cli_pull_failure_exits_1(
@@ -672,7 +753,7 @@ def test_cli_pull_failure_exits_1(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "42")
     monkeypatch.setenv("CORTEX_SYNC_API_KEY", "k" * 128)
-    monkeypatch.delenv("CORTEX_SYNC_INSTANCE", raising=False)
+    monkeypatch.setenv("CORTEX_SYNC_CONFIG", "cortex-sync.ini")
     (tmp_path / "cortex-sync.ini").write_text(
         "[instance:dev]\nxsiam_url = https://dev.example.invalid\n"
         "[content]\ncorrelations_dir = ./content/correlations\n",
@@ -697,7 +778,7 @@ def test_cli_pull_init_refuses_to_clear_the_config_folder(
     monkeypatch.chdir(project)
     monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "42")
     monkeypatch.setenv("CORTEX_SYNC_API_KEY", "k" * 128)
-    monkeypatch.delenv("CORTEX_SYNC_INSTANCE", raising=False)
+    monkeypatch.setenv("CORTEX_SYNC_CONFIG", "cortex-sync.ini")
     (project / "cortex-sync.ini").write_text(
         f"[instance:dev]\nxsiam_url = https://dev.example.invalid\n[content]\ncorrelations_dir = {correlations_dir}\n",
         encoding="utf-8",

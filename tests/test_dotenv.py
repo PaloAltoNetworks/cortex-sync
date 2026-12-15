@@ -21,20 +21,17 @@ _CONFIG = (
 )
 _DOTENV_KEY = "fromdotenv" + "d" * 118
 _PIPELINE_KEY = "frompipeline" + "p" * 116
-_ENV_KEYS = ("CORTEX_SYNC_API_KEY_ID", "CORTEX_SYNC_API_KEY", "CORTEX_SYNC_AUTH_MODE", "CORTEX_SYNC_INSTANCE")
 
 
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Empty working directory with a two-instance config, and no cortex-sync variables in the environment.
+    """Empty working directory with a two-instance config (conftest removes every CORTEX_SYNC_* variable).
 
     load_dotenv writes straight into os.environ, which monkeypatch does not track, so restore it by hand.
     """
     saved = dict(os.environ)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "cortex-sync.ini").write_text(_CONFIG, encoding="utf-8")
-    for key in _ENV_KEYS:
-        monkeypatch.delenv(key, raising=False)
     yield
     os.environ.clear()
     os.environ.update(saved)
@@ -57,12 +54,13 @@ def _write_env(directory: Path, text: str, mode: int = 0o600) -> Path:
 _KEYS = "CORTEX_SYNC_API_KEY_ID=7\nCORTEX_SYNC_API_KEY=" + _DOTENV_KEY + "\n"
 
 
-def test_env_file_supplies_credentials_and_instance(tmp_path: Path, pushed: list[AppConfig]) -> None:
-    _write_env(tmp_path, _KEYS + "CORTEX_SYNC_AUTH_MODE=advanced\nCORTEX_SYNC_INSTANCE=prod\n")
+def test_env_file_supplies_credentials_and_config_file(tmp_path: Path, pushed: list[AppConfig]) -> None:
+    _write_env(tmp_path, _KEYS + "CORTEX_SYNC_AUTH_MODE=advanced\nCORTEX_SYNC_CONFIG=cortex-sync.ini\n")
 
-    assert main(["correlations", "push"]) == 0
+    assert main(["correlations", "push", "-i", "prod"]) == 0
 
     [config] = pushed
+    assert config.config_path == Path("cortex-sync.ini")
     assert config.instance.name == "prod"
     assert config.credentials.api_key_id == "7"
     assert config.credentials.api_key == _DOTENV_KEY
@@ -72,32 +70,22 @@ def test_env_file_supplies_credentials_and_instance(tmp_path: Path, pushed: list
 def test_real_environment_wins_over_env_file(
     tmp_path: Path, pushed: list[AppConfig], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _write_env(tmp_path, _KEYS + "CORTEX_SYNC_INSTANCE=prod\n")
+    _write_env(tmp_path, _KEYS + "CORTEX_SYNC_CONFIG=cortex-sync.ini\n")
     monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "99")
     monkeypatch.setenv("CORTEX_SYNC_API_KEY", _PIPELINE_KEY)
-    monkeypatch.setenv("CORTEX_SYNC_INSTANCE", "dev")
 
-    assert main(["correlations", "push"]) == 0
+    assert main(["-c", "cortex-sync.ini", "correlations", "push", "-i", "dev"]) == 0
 
     [config] = pushed
-    assert config.instance.name == "dev"
     assert config.credentials.api_key_id == "99"
     assert config.credentials.api_key == _PIPELINE_KEY
-
-
-def test_instance_option_wins_over_env_file(tmp_path: Path, pushed: list[AppConfig]) -> None:
-    _write_env(tmp_path, _KEYS + "CORTEX_SYNC_INSTANCE=prod\n")
-
-    assert main(["correlations", "push", "-i", "dev"]) == 0
-
-    assert [c.instance.name for c in pushed] == ["dev"]
 
 
 def test_no_env_file_is_fine(pushed: list[AppConfig], monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "1")
     monkeypatch.setenv("CORTEX_SYNC_API_KEY", _PIPELINE_KEY)
 
-    assert main(["correlations", "push", "-i", "dev"]) == 0
+    assert main(["-c", "cortex-sync.ini", "correlations", "push", "-i", "dev"]) == 0
 
     assert len(pushed) == 1
 
@@ -112,17 +100,17 @@ def test_env_file_only_read_from_current_directory(
     (child / "cortex-sync.ini").write_text(_CONFIG, encoding="utf-8")
     monkeypatch.chdir(child)
 
-    assert main(["correlations", "push", "-i", "dev"]) == 1
+    assert main(["-c", "cortex-sync.ini", "correlations", "push", "-i", "dev"]) == 1
 
-    assert "No credentials" in capsys.readouterr().err
+    assert "No API key for instance 'dev'" in capsys.readouterr().err
 
 
 def test_help_does_not_read_env_file(tmp_path: Path) -> None:
-    _write_env(tmp_path, "CORTEX_SYNC_INSTANCE=prod\n")
+    _write_env(tmp_path, "CORTEX_SYNC_CONFIG=cortex-sync.ini\n")
 
     assert main(["--help"]) == 0
 
-    assert "CORTEX_SYNC_INSTANCE" not in os.environ
+    assert "CORTEX_SYNC_CONFIG" not in os.environ
 
 
 # setup_logging() replaces the root handlers with one that writes to stderr, so log output is read from capsys.
@@ -133,10 +121,10 @@ def test_logging_level_from_env_file(
 ) -> None:
     env_file = _write_env(tmp_path, _KEYS + "LOGGING_LEVEL=DEBUG\n")
 
-    assert main(["correlations", "push", "-i", "dev"]) == 0
+    assert main(["-c", "cortex-sync.ini", "correlations", "push", "-i", "dev"]) == 0
 
     assert logging.getLogger().level == logging.DEBUG
-    assert f"DEBUG | main | Loaded environment from {env_file}" in capsys.readouterr().err
+    assert f"DEBUG | Loaded environment from {env_file}" in capsys.readouterr().err
 
 
 def test_env_file_values_never_logged(
@@ -144,7 +132,7 @@ def test_env_file_values_never_logged(
 ) -> None:
     _write_env(tmp_path, _KEYS + "LOGGING_LEVEL=DEBUG\n", mode=0o644)
 
-    main(["correlations", "push", "-i", "dev"])
+    main(["-c", "cortex-sync.ini", "correlations", "push", "-i", "dev"])
 
     captured = capsys.readouterr()
     assert "Loaded environment from" in captured.err  # proves debug output was produced and checked
@@ -157,11 +145,9 @@ def test_env_file_readable_by_others_warns(
 ) -> None:
     env_file = _write_env(tmp_path, _KEYS, mode=0o644)
 
-    assert main(["correlations", "push", "-i", "dev"]) == 0
+    assert main(["-c", "cortex-sync.ini", "correlations", "push", "-i", "dev"]) == 0
 
-    assert f"WARNING | warn_if_readable_by_others | Environment file {env_file} is readable by other users" in (
-        capsys.readouterr().err
-    )
+    assert f"WARNING | Environment file {env_file} is readable by other users" in (capsys.readouterr().err)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="file modes are POSIX only")
@@ -170,7 +156,7 @@ def test_private_env_file_does_not_warn(
 ) -> None:
     _write_env(tmp_path, _KEYS + "LOGGING_LEVEL=DEBUG\n", mode=0o600)
 
-    assert main(["correlations", "push", "-i", "dev"]) == 0
+    assert main(["-c", "cortex-sync.ini", "correlations", "push", "-i", "dev"]) == 0
 
     err = capsys.readouterr().err
     assert "Loaded environment from" in err

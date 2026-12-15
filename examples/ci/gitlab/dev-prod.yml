@@ -1,0 +1,42 @@
+# cortex-sync with a dev and a prod tenant on GitLab CI/CD. Copy to .gitlab-ci.yml.
+#
+# Merge request: verify every rule with the dev tenant. Merge to main: verify with prod, show the changes, push to prod.
+#
+# Settings > CI/CD > Variables: add each variable twice, once per environment scope, with that tenant's value
+# (mask the key ID and the key):
+#   CORTEX_SYNC_XSIAM_URL    scope "dev" and scope "production"
+#   CORTEX_SYNC_API_KEY_ID   scope "dev" and scope "production"
+#   CORTEX_SYNC_API_KEY      scope "dev" and scope "production"
+# Mark the "production" ones "Protected" so only protected branches (main) get the prod key.
+# A job sees only the variables of its own environment. -i only sets the name shown in the output.
+
+image: python:3.12
+
+stages: [verify, deploy]
+
+default:
+  before_script:
+    # Replace <tag> with a release tag or commit SHA of cortex-sync.
+    - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git@<tag>"
+
+verify:
+  stage: verify
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  environment:
+    name: dev
+    action: verify  # uses the dev variables without recording a deployment
+  script:
+    - cortex-sync -i dev correlations verify --all
+
+deploy:
+  stage: deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"
+  environment:
+    name: production
+  resource_group: cortex-sync-deploy  # one push at a time
+  script:
+    - cortex-sync -i prod correlations verify --all
+    - cortex-sync -i prod correlations status --detailed
+    - cortex-sync -i prod correlations push

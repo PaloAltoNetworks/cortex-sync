@@ -16,7 +16,6 @@ Exit codes: 0 success, 1 expected failure (config, API, rule files, query), 2 us
 
 import argparse
 import logging
-import os
 import re
 import shutil
 import sys
@@ -32,17 +31,16 @@ from cortex_sync.common.logging_setup import setup_logging
 from cortex_sync.content.correlations import commands as correlations
 from cortex_sync.content.correlations.query import DEFAULT_TIMEOUT_SECONDS
 from cortex_sync.core.config import (
-    DEFAULT_CONFIG_FILE,
-    ENV_API_KEY,
-    ENV_API_KEY_ID,
     ENV_AUTH_MODE,
-    ENV_INSTANCE,
     AppConfig,
+    config_file_path,
     load_config,
+    load_correlations_dir,
     load_dotenv_file,
+    log_level,
     warn_if_readable_by_others,
 )
-from cortex_sync.core.cortex_api.client import CortexClient
+from cortex_sync.core.cortex_api.client import REDACTED, CortexClient
 
 logger = logging.getLogger(__name__)
 
@@ -66,19 +64,30 @@ _COMMANDS: dict[tuple[str, str], _CommandHelp] = {
     ("config", "check"): _CommandHelp(
         usage="",
         summary="Show the settings in use and test the connection",
-        description="Print the settings in use (tenant, URLs, auth mode, API key ID; never the\n"
+        description="Print the settings in use (tenant, URL, auth mode, API key ID; never the\n"
         "key) and make one read-only API call to test the connection.\n"
         "Changes nothing.",
         examples=(
-            ("Check the setup in the current folder", f"{_PROG} config check"),
-            ("Use a config file from another folder", f"{_PROG} config check -c ~/dac/cortex-sync.ini"),
+            ("Check the setup", f"{_PROG} config check"),
+            ("Check one instance of several", f"{_PROG} config check -i prod"),
+            ("Use another config file", f"{_PROG} config check -c ~/dac/cortex-sync.ini"),
+        ),
+    ),
+    ("utils", "uuid"): _CommandHelp(
+        usage="",
+        summary="Print a new random ID, e.g. for a rule's global_rule_id",
+        description="Print a new random UUID (version 4, lowercase), for example the\n"
+        "global_rule_id of a new rule. No config file or API call needed.",
+        examples=(
+            ("Print a new ID", f"{_PROG} utils uuid"),
+            ("Start a new rule file named after it", f"cp my_rule.yaml rules/$({_PROG} utils uuid).yaml"),
         ),
     ),
     ("correlations", "pull"): _CommandHelp(
         usage="(--init | --update)",
         summary="Download rules from the tenant into local files",
         description="Read the custom correlation rules from the tenant and write one YAML file\n"
-        "per rule to the rules folder (default ./content/correlations).\n"
+        "per rule to the rules folder (default ./correlations).\n"
         "Never changes the tenant.",
         examples=(
             ("First download, or reset the folder to match the tenant", f"{_PROG} correlations pull --init"),
@@ -87,9 +96,10 @@ _COMMANDS: dict[tuple[str, str], _CommandHelp] = {
     ),
     ("correlations", "status"): _CommandHelp(
         usage="[--detailed]",
-        summary="Show local changes since the last pull or push",
-        description="Compare the rule files with the last pull or push (.correlations-versions) and\n"
-        "count the rules added, modified and deleted. No API call; changes nothing.",
+        summary="Show local changes since the last pull",
+        description="Compare the rule files with the last pull (.correlations-versions) and\n"
+        "count the rules added, modified and deleted. Needs no tenant settings, makes\n"
+        "no API call and changes nothing.",
         examples=(
             ("Count local changes", f"{_PROG} correlations status"),
             ("List each changed rule", f"{_PROG} correlations status --detailed"),
@@ -111,14 +121,15 @@ _COMMANDS: dict[tuple[str, str], _CommandHelp] = {
         ),
     ),
     ("correlations", "verify"): _CommandHelp(
-        usage="(--all | -f FILE ...)",
+        usage="(-a | -f FILE ...)",
         summary="Check rule files with the tenant, without saving them",
         description="Ask the tenant whether it would accept each rule file (fields, ID, XQL, name),\n"
         "without creating or changing anything. Files that cannot be parsed, and files\n"
-        "that share an ID or a name, fail locally and are not sent. Needs XSIAM 6.1.0+.",
+        "that share an ID or a name, fail locally and are not sent. Needs XSIAM 6.1.0+.\n"
+        "A bare file name not in the current folder is taken from the rules folder.",
         examples=(
             ("Check every rule file", f"{_PROG} correlations verify --all"),
-            ("Check the files you changed", f"{_PROG} correlations verify -f rules/a.yaml -f rules/b.yaml"),
+            ("Check the files you changed", f"{_PROG} correlations verify -f a.yaml -f b.yaml"),
         ),
         exit_codes=(
             ("0", "Every rule is valid (warnings are allowed)"),
@@ -131,23 +142,24 @@ _COMMANDS: dict[tuple[str, str], _CommandHelp] = {
         summary="Run a rule's XQL over a time range, without saving",
         description="Run the XQL query of one rule file over a time range. The tenant saves\n"
         "nothing (read-only). Prints the hit count and the first 50 rows, or writes\n"
-        "every row to --output as JSON lines.\n"
+        "every row to --output as JSON lines. A bare file name not in the current\n"
+        "folder is taken from the rules folder.\n"
         "Give the range as --relative-time (the last 30s, 10m, 2h, 7d) or as\n"
         "--start-time and --end-time in ISO 8601 with a timezone, e.g.\n"
         "2026-09-01T05:30:00Z.",
         examples=(
             (
                 "Run a rule over the last 10 minutes",
-                f"{_PROG} correlations test -f rules/my_rule.yaml --relative-time 10m",
+                f"{_PROG} correlations test -f my_rule.yaml --relative-time 10m",
             ),
             (
                 "Run a rule over one day",
-                f"{_PROG} correlations test -f rules/my_rule.yaml \\\n"
+                f"{_PROG} correlations test -f my_rule.yaml \\\n"
                 "      --start-time 2026-09-01T00:00:00Z --end-time 2026-09-02T00:00:00Z",
             ),
             (
                 "Save every hit of the last day to a file",
-                f"{_PROG} correlations test -f rules/my_rule.yaml --relative-time 1d \\\n      --output hits.jsonl",
+                f"{_PROG} correlations test -f my_rule.yaml --relative-time 1d \\\n      --output hits.jsonl",
             ),
         ),
         exit_codes=(
@@ -155,14 +167,15 @@ _COMMANDS: dict[tuple[str, str], _CommandHelp] = {
             ("1", "The query failed or timed out, or the rule file is invalid"),
         ),
     ),
-    ("utils", "uuid"): _CommandHelp(
+    ("correlations", "new"): _CommandHelp(
         usage="",
-        summary="Print a new random ID, e.g. for a rule's global_rule_id",
-        description="Print a new random UUID (version 4, lowercase), for example the\n"
-        "global_rule_id of a new rule. No config file or API call needed.",
+        summary="Create an empty rule file with a new global_rule_id",
+        description="Copy the fields of the first rule file into <new id>.yaml in the rules\n"
+        "folder, with every value empty except a new global_rule_id. Fill in the\n"
+        "fields before verify or push. Needs no tenant settings and makes no API call.",
         examples=(
-            ("Print a new ID", f"{_PROG} utils uuid"),
-            ("Start a new rule file named after it", f"cp my_rule.yaml rules/$({_PROG} utils uuid).yaml"),
+            ("Create a new rule file", f"{_PROG} correlations new"),
+            ("See it as an added rule", f"{_PROG} correlations status --detailed"),
         ),
     ),
 }
@@ -189,34 +202,24 @@ _ROOT_DESCRIPTION = f"""\
 Keep Cortex XSIAM correlation rules in Git and sync them with your tenant.
 
 Getting started:
-  1. Create {DEFAULT_CONFIG_FILE} in this folder:
+  1. Create a credentials file for the instance, e.g. prod_api_key.json
+     (chmod 600, keep it out of Git):
+       {{"api_key_id": "<key id>", "api_key": "<key>", "auth_mode": "standard"}}
+  2. Create cortex-sync.ini in this folder (or name another file with -c):
        [instance:prod]
-       xsiam_url = https://<your-tenant>.xdr.us.paloaltonetworks.com
-  2. Create .env in this folder with your API key:
-       {ENV_API_KEY_ID}=<key id>
-       {ENV_API_KEY}=<key>
-  3. {_PROG} config check                 Test the connection
-  4. {_PROG} correlations pull --init     Download all rules
+       xsiam_url = <XSIAM API URL>
+       credentials_file = /path/to/prod_api_key.json
+  3. Test the connection:
+       {_PROG} config check
+  4. Download all rules:
+       {_PROG} correlations pull --init
 
 Commands:
 {_table((f"{group} {name}", spec.summary) for (group, name), spec in _COMMANDS.items())}"""
 
 _ROOT_EPILOG = f"""\
-Environment:
-{
-    _table(
-        [
-            (ENV_API_KEY_ID, "API key ID"),
-            (ENV_API_KEY, "API key secret"),
-            (ENV_AUTH_MODE, "standard (default) or advanced"),
-            (ENV_INSTANCE, "Tenant to use, same as --instance"),
-        ]
-    )
-}
-  These can also go in ./.env (keep it out of Git).
-  More settings (batch size, workers, logging): see README.md.
-
-Run '{_PROG} <group> <command> --help' for details and examples."""
+Run '{_PROG} <group> <command> --help' for details and examples.
+More settings, and running in CI with environment variables: see README.md."""
 
 
 class _HelpFormatter(argparse.RawDescriptionHelpFormatter):
@@ -259,8 +262,12 @@ def _iso_datetime(value: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
-def _add_global_flags(parser: argparse.ArgumentParser, *, config: bool = True, version: bool = False) -> None:
+def _add_global_flags(
+    parser: argparse.ArgumentParser, *, config: bool = True, instance: bool = True, version: bool = False
+) -> None:
     """Add the "Global flags" section: --config and --instance (root and every command), --help, --version (root).
+
+    ``instance`` False leaves out --instance, for commands that need no tenant.
 
     Called after the command's own flags so this section prints last. ``default=SUPPRESS`` keeps a command's
     unset option from overwriting the value given before the group.
@@ -274,15 +281,16 @@ def _add_global_flags(parser: argparse.ArgumentParser, *, config: bool = True, v
             metavar="PATH",
             type=Path,
             default=argparse.SUPPRESS,
-            help=f"Config file (default: ./{DEFAULT_CONFIG_FILE})",
+            help="Config file (default: ./cortex-sync.ini if it exists)",
         )
-        flags.add_argument(
-            "-i",
-            "--instance",
-            metavar="NAME",
-            default=argparse.SUPPRESS,
-            help=f"Tenant to use; only needed when the config file defines more than one (default: ${ENV_INSTANCE})",
-        )
+        if instance:
+            flags.add_argument(
+                "-i",
+                "--instance",
+                metavar="NAME",
+                default=argparse.SUPPRESS,
+                help="Instance in the config file; needed when it defines more than one",
+            )
     flags.add_argument("-h", "--help", action="help", help="Show this help")
     if version:
         flags.add_argument("--version", action="version", version=f"{_PROG} {__version__}", help="Show the version")
@@ -290,20 +298,23 @@ def _add_global_flags(parser: argparse.ArgumentParser, *, config: bool = True, v
 
 def _load(args: argparse.Namespace) -> AppConfig:
     """Load the config for the selected instance. Done per command so --help works without a config file."""
-    config_path = getattr(args, "config_path", Path(DEFAULT_CONFIG_FILE))
-    instance = getattr(args, "instance", None) or os.environ.get(ENV_INSTANCE, "").strip() or None
-    return load_config(config_path, instance)
+    return load_config(config_file_path(getattr(args, "config_path", None)), getattr(args, "instance", None))
+
+
+def _rules_dir(args: argparse.Namespace) -> Path:
+    """Only the rules folder, for commands that work on local files and need no tenant (no instance, URL or key)."""
+    return load_correlations_dir(config_file_path(getattr(args, "config_path", None)))
 
 
 def _config_check(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     cfg = _load(args)
-    print(f"Instance: {cfg.instance.name}")
-    print(f"XSIAM URL: {cfg.instance.xsiam_url}")
-    print(f"API URL: {cfg.instance.api_url}")
+    print(f"Config file: {cfg.config_path if cfg.config_path is not None else 'none (environment only)'}")
+    if cfg.instance.name:
+        print(f"Instance: {cfg.instance.name}")
+    print(f"XSIAM URL: {cfg.instance.xsiam_url.replace(cfg.credentials.api_key, REDACTED)}")  # a key pasted in it
     print(f"Auth mode: {cfg.credentials.auth_mode}")
     print(f"API key ID: {cfg.credentials.api_key_id}")
-    print(f"Batch size: {cfg.sync.batch_size}")
-    print(f"Max workers: {cfg.sync.max_workers}")
+    print(f"Correlations dir: {cfg.content.correlations_dir}")
     try:
         endpoint = CortexClient(cfg.instance, cfg.credentials).check_connection()
     except ApiError as exc:
@@ -335,12 +346,16 @@ def _diagnose_auth_mode(cfg: AppConfig, original: ApiError) -> None:
     )
 
 
+def _correlations_new(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    correlations.new(_rules_dir(args))
+
+
 def _correlations_pull(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     correlations.pull(_load(args), init=args.init, update=args.update)
 
 
 def _correlations_status(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    correlations.status(_load(args), detailed=args.detailed)
+    correlations.status(_rules_dir(args), detailed=args.detailed)
 
 
 def _correlations_push(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> int | None:
@@ -406,15 +421,16 @@ def _add_command(
     add_flags: Callable[[argparse.ArgumentParser], None] | None = None,
     *,
     uses_config: bool = True,
+    uses_instance: bool = True,
 ) -> None:
     """Add one command. Its own flags come from ``add_flags``; the global flags are added after them
-    (only ``--help`` when the command reads no config)."""
+    (only ``--help`` when the command reads no config; no ``--instance`` when it needs no tenant)."""
     spec = _COMMANDS[(group, name)]
     sections = [f"Examples:\n{_examples(spec.examples)}"]
     if spec.exit_codes:
         sections.append(f"Exit codes:\n{_table(spec.exit_codes)}")
     # Hand-written usage is not wrapped by argparse: wrap it at 79 columns, keeping each [option] in one piece.
-    global_usage = _GLOBAL_USAGE if uses_config else ""
+    global_usage = (_GLOBAL_USAGE if uses_instance else "[-c PATH]") if uses_config else ""
     words = " ".join(part for part in (_PROG, group, name, spec.usage, global_usage) if part)
     pieces = re.findall(r"\[[^\]]*\]|\([^)]*\)|\S+", words)
     lines = [""]
@@ -433,17 +449,17 @@ def _add_command(
     )
     if add_flags is not None:
         add_flags(parser)
-    _add_global_flags(parser, config=uses_config)
+    _add_global_flags(parser, config=uses_config, instance=uses_instance)
     parser.set_defaults(handler=handler, command_parser=parser)
 
 
 def _pull_flags(parser: argparse.ArgumentParser) -> None:
     choice = parser.add_argument_group("Flags (choose one)").add_mutually_exclusive_group(required=True)
     choice.add_argument(
-        "--init", action="store_true", help="Replace everything in the rules folder with the tenant's rules"
+        "--init", action="store_true", help="Replace the .yaml files in the rules folder with the tenant's rules"
     )
     choice.add_argument(
-        "--update", action="store_true", help="Add new rules and rewrite changed ones; never deletes local files"
+        "--update", action="store_true", help="Add new rules, rewrite changed ones, remove rules deleted in the tenant"
     )
 
 
@@ -461,7 +477,7 @@ def _push_flags(parser: argparse.ArgumentParser) -> None:
 
 def _verify_flags(parser: argparse.ArgumentParser) -> None:
     choice = parser.add_argument_group("Flags (choose one)").add_mutually_exclusive_group(required=True)
-    choice.add_argument("--all", dest="verify_all", action="store_true", help="Check every rule file")
+    choice.add_argument("-a", "--all", dest="verify_all", action="store_true", help="Check every rule file")
     choice.add_argument(
         "-f",
         "--file",
@@ -470,13 +486,20 @@ def _verify_flags(parser: argparse.ArgumentParser) -> None:
         type=Path,
         action="append",
         default=[],
-        help="Check this rule file; repeat for more files",
+        help="Check this rule file (a bare name: here, else the rules folder); repeat for more",
     )
 
 
 def _test_flags(parser: argparse.ArgumentParser) -> None:
     flags = parser.add_argument_group("Flags")
-    flags.add_argument("-f", "--file", metavar="FILE", type=Path, required=True, help="Rule file whose XQL to run")
+    flags.add_argument(
+        "-f",
+        "--file",
+        metavar="FILE",
+        type=Path,
+        required=True,
+        help="Rule file whose XQL to run (a bare name: here, else the rules folder)",
+    )
     flags.add_argument(
         "--relative-time",
         metavar="DURATION",
@@ -541,10 +564,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     corr_commands = _add_group(groups, "correlations")
     _add_command(corr_commands, "correlations", "pull", _correlations_pull, _pull_flags)
-    _add_command(corr_commands, "correlations", "status", _correlations_status, _status_flags)
+    _add_command(corr_commands, "correlations", "status", _correlations_status, _status_flags, uses_instance=False)
     _add_command(corr_commands, "correlations", "push", _correlations_push, _push_flags)
     _add_command(corr_commands, "correlations", "verify", _correlations_verify, _verify_flags)
     _add_command(corr_commands, "correlations", "test", _correlations_test, _test_flags)
+    _add_command(corr_commands, "correlations", "new", _correlations_new, uses_instance=False)
 
     utils_commands = _add_group(groups, "utils")
     _add_command(utils_commands, "utils", "uuid", _utils_uuid, uses_config=False)
@@ -559,7 +583,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SystemExit as exc:  # --help, --version and usage errors
         return exc.code if isinstance(exc.code, int) else 1
     env_file = load_dotenv_file()  # before logging, so LOGGING_LEVEL can come from .env
-    setup_logging()
+    try:  # the level can come from the config file
+        setup_logging(*log_level(config_file_path(getattr(args, "config_path", None))))
+    except CortexSyncError:
+        setup_logging()  # the command reports the config file error when it loads the config
     if env_file is not None:
         logger.debug("Loaded environment from %s", env_file)
         warn_if_readable_by_others(env_file, "Environment file")

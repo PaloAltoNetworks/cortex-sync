@@ -1,0 +1,33 @@
+# cortex-sync with one tenant on Bitbucket Pipelines. Copy to bitbucket-pipelines.yml.
+#
+# Pull request: verify every rule with the tenant. Merge to main: verify, show the changes, then push.
+#
+# Repository settings > Pipelines > Repository variables: add (mark the key ID and the key "Secured")
+#   CORTEX_SYNC_XSIAM_URL    <XSIAM API URL>
+#   CORTEX_SYNC_API_KEY_ID   the API key ID
+#   CORTEX_SYNC_API_KEY      the API key
+# Bitbucket passes them to every step as environment variables.
+# Or put them in a deployment environment (Repository settings > Deployments) and add "deployment: <name>" to
+# the main step; with Bitbucket Premium, limit that environment to main.
+# The rules are in ./correlations; set CORTEX_SYNC_CORRELATIONS_DIR for another folder.
+
+image: python:3.12
+
+pipelines:
+  pull-requests:
+    "**":
+      - step:
+          name: Verify rules
+          script:
+            # Replace <tag> with a release tag or commit SHA of cortex-sync.
+            - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git@<tag>"
+            - cortex-sync correlations verify --all
+  branches:
+    main:
+      - step:
+          name: Push rules to the tenant
+          script:
+            - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git@<tag>"
+            - cortex-sync correlations verify --all
+            - cortex-sync correlations status --detailed
+            - cortex-sync correlations push

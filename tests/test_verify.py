@@ -327,13 +327,13 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, _Fak
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "42")
     monkeypatch.setenv("CORTEX_SYNC_API_KEY", "k" * 128)
-    monkeypatch.delenv("CORTEX_SYNC_INSTANCE", raising=False)
+    monkeypatch.setenv("CORTEX_SYNC_CONFIG", "cortex-sync.ini")
     (tmp_path / "cortex-sync.ini").write_text(
         "[instance:prod]\nxsiam_url = https://tenant.example.invalid\n", encoding="utf-8"
     )
     http = _FakeHttp()
     monkeypatch.setattr(client_module.requests, "Session", lambda: http)
-    return tmp_path / "content" / "correlations", http
+    return tmp_path / "correlations", http
 
 
 def test_cli_verify_all_passes(project: tuple[Path, _FakeHttp], capsys: pytest.CaptureFixture[str]) -> None:
@@ -343,16 +343,80 @@ def test_cli_verify_all_passes(project: tuple[Path, _FakeHttp], capsys: pytest.C
     code = main(["correlations", "verify", "--all"])
 
     assert code == 0, capsys.readouterr()
-    assert http.urls == ["https://api-tenant.example.invalid" + endpoints.CORRELATIONS_VERIFY]
+    assert http.urls == ["https://tenant.example.invalid" + endpoints.CORRELATIONS_VERIFY]
 
 
 def test_cli_verify_file_fails_with_exit_1(project: tuple[Path, _FakeHttp], capsys: pytest.CaptureFixture[str]) -> None:
     rules_dir, _http = project
     _write(rules_dir, _rule("a"), _rule("x", name="bad"))
 
-    code = main(["correlations", "verify", "-f", "content/correlations/x.yaml"])
+    code = main(["correlations", "verify", "-f", "correlations/x.yaml"])
 
     out = capsys.readouterr().out
     assert code == 1
-    assert "content/correlations/x.yaml" in out
+    assert "correlations/x.yaml" in out
     assert "Correlation rule bad exists" in out
+
+
+# --- -a and bare file names -------------------------------------------------------------------------------------------
+
+
+def test_cli_verify_short_all(project: tuple[Path, _FakeHttp], capsys: pytest.CaptureFixture[str]) -> None:
+    rules_dir, http = project
+    _write(rules_dir, _rule("a"))
+
+    assert main(["correlations", "verify", "-a"]) == 0, capsys.readouterr()
+    assert len(http.urls) == 1
+
+
+def test_cli_verify_bare_name_is_taken_from_the_rules_folder(
+    project: tuple[Path, _FakeHttp], capsys: pytest.CaptureFixture[str]
+) -> None:
+    rules_dir, http = project
+    _write(rules_dir, _rule("a"), _rule("x", name="bad"))
+
+    code = main(["correlations", "verify", "-f", "x.yaml", "-f", "a.yaml"])
+
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "correlations/x.yaml" in out
+    assert "Valid: 1 (0 with warnings), Invalid: 1" in out
+    assert len(http.urls) == 1
+
+
+def test_cli_verify_bare_name_in_the_current_folder_wins(
+    project: tuple[Path, _FakeHttp], capsys: pytest.CaptureFixture[str]
+) -> None:
+    rules_dir, _http = project
+    _write(rules_dir, _rule("x", name="bad"))
+    _write(rules_dir.parent, _rule("x"))  # ./x.yaml, valid
+
+    assert main(["correlations", "verify", "-f", "x.yaml"]) == 0, capsys.readouterr()
+
+
+def test_cli_verify_same_file_by_bare_name_and_path_is_checked_once(
+    project: tuple[Path, _FakeHttp], capsys: pytest.CaptureFixture[str]
+) -> None:
+    rules_dir, _http = project
+    _write(rules_dir, _rule("a"))
+
+    code = main(["correlations", "verify", "-f", "a.yaml", "-f", "correlations/a.yaml"])
+
+    assert code == 0
+    assert "Valid: 1 (0 with warnings), Invalid: 0" in capsys.readouterr().out
+
+
+def test_cli_verify_missing_names_both_places_for_a_bare_name_only(
+    project: tuple[Path, _FakeHttp], capsys: pytest.CaptureFixture[str]
+) -> None:
+    rules_dir, http = project
+    rules_dir.mkdir()
+
+    code = main(["correlations", "verify", "-f", "nope.yaml", "-f", "sub/gone.yaml"])
+
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "file not found (not in the current folder or in correlations)" in out
+    assert "sub/gone.yaml" in out
+    assert out.count("not in the current folder") == 1
+    assert http.urls == []
