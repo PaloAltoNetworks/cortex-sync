@@ -5,20 +5,59 @@ that you track in Git, and syncs them with an XSIAM tenant through the Public AP
 from a CI/CD pipeline.
 
 > Status: the config reader, the authenticated API client, `config check`, `utils uuid` and all the
-> correlations commands (`pull`, `status`, `push`, `verify` and `test`) work.
+> correlations commands (`pull`, `status`, `push`, `verify`, `test` and `new`) work.
 
 ## Install
 
-Python 3.12 or later is required. Runtime dependencies: `requests` (HTTP), `python-dotenv` (`.env` file) and
-`ruamel.yaml` (rule files). The command line uses the standard library `argparse`.
+Python 3.12 or later is required. Install cortex-sync once on your machine; it then works in any folder, including
+your rules repository. Runtime dependencies: `requests` (HTTP), `python-dotenv` (`.env` file) and `ruamel.yaml`
+(rule files).
+
+**With uv** (recommended):
 
 ```bash
-pip install .
+uv tool install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
+cortex-sync --help
+uv tool upgrade cortex-sync        # later: get the newest version
+```
+
+If the shell cannot find `cortex-sync`, run `uv tool update-shell` and open a new terminal.
+
+**With pip**, in a virtual environment inside your rules repository:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
 cortex-sync --help
 ```
 
-For development: `pip install -e ".[dev]"`, then `pre-commit install`. Checks: `ruff check src tests`, `mypy`,
-`pytest` and `pre-commit run --all-files`.
+To get the newest version later, add `--upgrade --force-reinstall --no-deps` to the same `pip install` command
+(`--upgrade` alone keeps an installed git version). To pin a version with either tool, add `@<commit SHA>` to the URL.
+
+**For development**, from a clone of this repository: `pip install -e ".[dev]"`, then `pre-commit install`. Checks:
+`ruff check src tests`, `mypy`, `pytest` and `pre-commit run --all-files`.
+
+## Set up a rules repository
+
+Your correlation rules live in their own Git repository, separate from cortex-sync. From an empty folder:
+
+```bash
+mkdir my-dac-repo && cd my-dac-repo
+git init
+printf 'cortex-sync.ini\n*api_key*.json\n.env\n.venv/\n' > .gitignore
+# Create cortex-sync.ini (see Configuration). Keep the credentials file outside the repository, with chmod 600.
+cortex-sync config check                   # settings and a test call
+cortex-sync correlations pull --init       # every tenant rule into ./correlations
+git add .gitignore correlations
+git commit -m "Correlation rules from the tenant"
+```
+
+- Commit `correlations/`, including `.correlations-versions`: `status` and `push` compare the files with it. Never
+  commit `cortex-sync.ini`, the credentials file or `.env`.
+- For CI, copy one of the [examples](#ci) to `.github/workflows/cortex-sync.yml`, `.gitlab-ci.yml` or
+  `bitbucket-pipelines.yml` and set the three variables in the CI system's secret store.
+- For everyday work, see [Local work](#local-work).
 
 ## Configuration
 
@@ -54,6 +93,7 @@ log_level = INFO
 
 ```
 my-dac-repo/
+├── .gitignore
 ├── cortex-sync.ini            (optional, git-ignored)
 └── correlations/
     ├── .correlations-versions
@@ -143,8 +183,8 @@ No config file is needed in CI. Each job gets the tenant from three variables, s
 | Bitbucket Pipelines | Repository settings > Deployments (`deployment:` in the step) | deployment permissions (Premium) |
 | Others (Azure DevOps, Jenkins, CircleCI ...) | any secret store that sets environment variables for a job | the platform's branch or approval rules |
 
-Install the latest version from GitHub: `pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"`.
-To pin a version, add `@<commit SHA>` (or `@<tag>` once releases are tagged) to the URL.
+CI jobs install cortex-sync with pip, as in the examples: the latest version, or add `@<commit SHA>` to the URL to pin
+one.
 
 ### Authentication
 
