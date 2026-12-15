@@ -5,7 +5,8 @@
 write, partial failures, and that push never changes local files.
 
 The tenant is a fake client holding rules in memory (the network edge); the files and the versions file are real.
-The scenario IDs (A5, B2 ...) are the ones in the README's scenario table.
+The scenario IDs in the comments (A5, B1 ...) label the cases from the push design; each test's name says what it
+checks.
 """
 
 from collections.abc import Mapping, Sequence
