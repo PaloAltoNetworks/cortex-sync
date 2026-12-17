@@ -174,16 +174,16 @@ def test_duplicate_global_rule_id_fails_the_second_file(tmp_path: Path, capsys: 
     assert tenant.sent_ids == ["a"]
     out = capsys.readouterr().out
     assert "the same global_rule_id as" in out
-    assert "copy.yaml looks like a copy" in out
+    assert "if one is a copy" in out
 
 
-def test_misnamed_file_warns(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_any_file_name_is_accepted_without_a_warning(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     (tmp_path / "renamed.yaml").write_text(to_yaml(_rule("original")), encoding="utf-8")
 
     with caplog.at_level(logging.WARNING):
         assert _run(FakeTenant(), tmp_path) == 0
 
-    assert "renamed.yaml holds global_rule_id 'original'" in caplog.text
+    assert caplog.records == []
 
 
 def test_ids_differing_only_in_case_fail(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

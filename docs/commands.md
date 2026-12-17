@@ -15,7 +15,7 @@ config file).
 | [`correlations push`](#correlations-push) | Upload local changes to the tenant | `--fail-fast` |
 | [`correlations verify`](#correlations-verify) | Check rule files with the tenant, without saving them | `-a/--all` or `-f FILE` (choose one) |
 | [`correlations test`](#correlations-test) | Run a rule's XQL over a time range, without saving | `-f FILE (--relative-time 10m \| --start-time T --end-time T) [--output FILE] [--timeout S]` |
-| [`correlations new`](#correlations-new) | Create an empty rule file with a new `global_rule_id` (no tenant, no API call) | |
+| [`correlations new`](#correlations-new) | Create an empty rule file with a name and a new `global_rule_id` (no tenant, no API call) | `-n NAME` |
 | [`utils uuid`](#utils-uuid) | Print a new random ID, e.g. for a rule's `global_rule_id` (no config, no API call) | |
 
 Global flags, accepted before the group or after the command: `-c, --config PATH` (default `$CORTEX_SYNC_CONFIG`,
@@ -41,9 +41,11 @@ so they can be committed to Git. It never changes the tenant. Exactly one option
   files and subfolders (READMEs, notes) are kept, and a warning lists the kept files (hidden ones are not listed).
   If the tenant has no custom rules, nothing changes.
 - `--update` matches local files to tenant rules by the `global_rule_id` inside the file. A new rule gets a new
-  file, a changed rule's file is rewritten in place (it keeps its name), and an unchanged one is skipped (the tenant
-  wins). A rule deleted in the tenant has its file removed; files of rules never pulled are left alone.
-  Formatting-only differences do not count, so running it twice in a row changes nothing the second time.
+  file, a changed rule's file is rewritten, a rule renamed in the tenant has its file renamed to match, and an
+  unchanged one is skipped (the tenant wins). A rule deleted in the tenant has its file removed; files of rules
+  never pulled are left alone, and their file names are never given to tenant rules. New files are written before
+  old ones are removed. Formatting-only differences do not count, so running it twice in a row changes nothing the
+  second time.
 
 ```console
 $ cortex-sync correlations pull --init
@@ -52,7 +54,8 @@ INFO | Retrieved a total of 82 correlation rules
 INFO | Writing 82 rule files to /home/me/dac/correlations
 ```
 
-Rule files are block-style YAML named `<global_rule_id>.yaml`, with a fixed key order (the order the API returns),
+Each rule file is named after the rule's `name` in snake case (see [File names](#file-names)), e.g.
+`okta_mfa_bypass_attempt.yaml`. Rule files are block-style YAML with a fixed key order (the order the API returns),
 so Git diffs stay small. Multi-line text such as `xql_query` keeps its line breaks:
 
 ```yaml
@@ -204,15 +207,21 @@ _time                 user   src_ip
 
 ## `correlations new`
 
-`new` creates `<new id>.yaml` in `correlations_dir` with the fields of the first rule file (by name), every value
-empty except a new `global_rule_id` (a random UUID). Fill in the fields, then `verify` it; an unfilled file fails
-`verify` and stops `push`. It never overwrites a file and does not change the versions file, so `status` shows the
-rule as added. With no rule files to copy, it creates nothing and suggests `pull --init`. It needs no tenant and
-makes no API call.
+`new -n NAME` creates a rule file in `correlations_dir`, named after `NAME` in snake case (see
+[File names](#file-names)). The file has the fields of the first rule file (by file name), every value empty except
+`name` (`NAME`, without leading or trailing spaces) and a new `global_rule_id` (a random UUID). Fill in the fields,
+then `verify` it; an unfilled file fails `verify` and stops `push`.
+
+- `-n, --name NAME` is required. An empty name, or a name another rule file already has, is an error (exit `1`).
+- When the file name is taken, `_2`, `_3`... is added. It never overwrites a file.
+- It does not change the versions file, so `status` shows the rule as added.
+- With no rule files to copy, it creates nothing and suggests `pull --init`. Unreadable rule files are skipped with
+  a warning.
+- It needs no tenant and makes no API call.
 
 ```console
-$ cortex-sync correlations new
-INFO | Created new rule template file correlations/3f6c1d2e-8a4b-4c7d-9e21-5b0a7f3c9d11.yaml
+$ cortex-sync correlations new -n "Okta MFA bypass"
+INFO | Created new rule file correlations/okta_mfa_bypass.yaml
 ```
 
 ## `utils uuid`
@@ -223,10 +232,9 @@ is always a valid `global_rule_id` and file name. No config file or API call is 
 ```console
 $ cortex-sync utils uuid
 3f2b8c1e-7a4d-4e9b-8c2f-1d5e6a7b8c9d
-$ cp my_rule.yaml correlations/$(cortex-sync utils uuid).yaml
 ```
 
-Set the same value as `global_rule_id` inside the file (the file name must match it).
+Use it as the `global_rule_id` of a copied rule file (see [Rule identity](#rule-identity)).
 
 ## Exit codes
 
@@ -248,19 +256,40 @@ $ echo $?
 
 ### Rule identity
 
-Rules are identified by `global_rule_id` only. It is the file name (`<global_rule_id>.yaml`) and the key that links
-a file to a tenant rule. The tenant-local `rule_id` and the fields the server sets (`created_by`, `insert_time`,
+Rules are identified by `global_rule_id` only: it is the key that links a file to a tenant rule. The file name does
+not matter for that. The tenant-local `rule_id` and the fields the server sets (`created_by`, `insert_time`,
 `modify_time`, `hits`) are never written or sent. A tenant rule without a `global_rule_id` is skipped with a warning
 that names it.
 
-To add a rule by copying a file, change both `global_rule_id` and `name` in the copy. The file name alone does not
-matter: the `global_rule_id` inside the file is what links it to a tenant rule, so a renamed copy that keeps the old
-ID claims the same rule and every command stops with an error that names the copy. A warning is also shown for any
-file not named `<global_rule_id>.yaml`.
+To add a rule, prefer `correlations new -n NAME`. To add one by copying a file, change both `global_rule_id`
+(`cortex-sync utils uuid`) and `name` in the copy: a copy that keeps the old ID claims the same rule, and every
+command stops with an error that names both files.
 
-Every `global_rule_id` must be a safe file name: 1 to 64 characters from `A-Z a-z 0-9 . _ -`, not starting with
-`.`. Two IDs that differ only in case are rejected (they would share a file on macOS and Windows). A
-`global_rule_id` that looks like a number must be quoted (`global_rule_id: '1234'`).
+Every `global_rule_id` must be 1 to 64 characters from `A-Z a-z 0-9 . _ -`, not starting with `.`. Two IDs that
+differ only in case are rejected. A `global_rule_id` that looks like a number must be quoted
+(`global_rule_id: '1234'`).
+
+### File names
+
+`pull` and `new` name each rule file after the rule's `name` in snake case:
+
+- Accents are dropped (`é` becomes `e`) and other non-ASCII characters removed.
+- camelCase is split into words (`OktaMFABypass` becomes `okta_mfa_bypass`).
+- The text is lowercased, and every run of characters other than `a-z 0-9` becomes one `_`, with none at the start
+  or end. The result is cut to 100 characters.
+- When nothing is left (no name, or a name without ASCII letters or digits), the `global_rule_id` is used.
+- When two rules would get the same file name (compared ignoring case, as macOS and Windows do), the first by
+  `global_rule_id` gets `<name>.yaml` and the others `<name>_2.yaml`, `<name>_3.yaml`... A rule keeps its suffix on
+  later pulls as long as its name does not change.
+
+| `name` | File |
+|---|---|
+| `Okta MFA bypass attempt` | `okta_mfa_bypass_attempt.yaml` |
+| `AWS Root-Login (console)` | `aws_root_login_console.yaml` |
+| `Détection réseau` | `detection_reseau.yaml` |
+
+`pull --update` renames a file when its rule is renamed in the tenant. `status`, `push`, `verify` and `test` read any
+`.yaml` file in the folder, whatever its name.
 
 ### The versions file
 

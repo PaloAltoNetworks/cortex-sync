@@ -24,7 +24,9 @@ from cortex_sync.content.correlations.files import (
     load_local_rules,
     load_versions,
     parse_rule_text,
+    rule_file_names,
     rule_hash,
+    snake_case,
     to_yaml,
 )
 from cortex_sync.content.correlations.remote import PAGE_SIZE, get_remote_correlations
@@ -206,10 +208,10 @@ def test_init_replaces_yaml_files_and_keeps_the_rest(tmp_path: Path, caplog: pyt
         ".correlations-versions",
         ".hidden",
         "README.md",
-        "a.yaml",
-        "b.yaml",
-        "c.yaml",
         "notes",
+        "rule_a.yaml",
+        "rule_b.yaml",
+        "rule_c.yaml",
     ]
     assert (directory / "README.md").read_text(encoding="utf-8") == "readme\n"
     assert (directory / "notes" / "x.yaml").read_text(encoding="utf-8") == "old\n"  # subfolders are not touched
@@ -232,7 +234,7 @@ def test_init_does_not_warn_about_hidden_files_or_folders(tmp_path: Path, caplog
         get_correlations(FakeTenant([_rule("a")]), directory, init=True)
 
     assert caplog.records == []
-    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, ".gitkeep", "a.yaml", "notes"]
+    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, ".gitkeep", "notes", "rule_a.yaml"]
 
 
 def test_init_on_folder_with_only_rule_files_does_not_warn(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -242,7 +244,7 @@ def test_init_on_folder_with_only_rule_files_does_not_warn(tmp_path: Path, caplo
     with caplog.at_level(logging.WARNING):
         get_correlations(FakeTenant([_rule("b")]), directory, init=True)
 
-    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, "b.yaml"]
+    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, "rule_b.yaml"]
     assert "Keeping" not in caplog.text
 
 
@@ -258,7 +260,7 @@ def test_init_never_follows_symlinks(tmp_path: Path) -> None:
 
     get_correlations(FakeTenant([_rule("a")]), directory, init=True)
 
-    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, "a.yaml", "link-to-dir"]
+    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, "link-to-dir", "rule_a.yaml"]
     assert (directory / "link-to-dir").is_symlink()
     assert sorted(path.name for path in outside.iterdir()) == ["precious.txt"]
     assert (outside / "precious.txt").read_text(encoding="utf-8") == "keep me\n"
@@ -295,7 +297,7 @@ def test_init_through_symlinked_folder_keeps_the_link(tmp_path: Path) -> None:
     get_correlations(FakeTenant([_rule("a")]), link, init=True)
 
     assert link.is_symlink()
-    assert sorted(path.name for path in real.iterdir()) == [VERSIONS_FILE, "a.yaml", "old.txt"]
+    assert sorted(path.name for path in real.iterdir()) == [VERSIONS_FILE, "old.txt", "rule_a.yaml"]
 
 
 def test_init_keeps_folder_permissions(tmp_path: Path) -> None:
@@ -396,7 +398,7 @@ def test_update_does_not_apply_the_clear_guards(tmp_path: Path) -> None:
 
     get_correlations(FakeTenant([_rule("a")]), directory, init=False)
 
-    assert (directory / "a.yaml").is_file()
+    assert (directory / "rule_a.yaml").is_file()
     assert (directory / ".git").is_dir()
 
 
@@ -405,7 +407,7 @@ def test_init_creates_missing_folder(tmp_path: Path) -> None:
 
     get_correlations(FakeTenant([_rule("a")]), directory, init=True)
 
-    assert _yaml_names(directory) == ["a.yaml"]
+    assert _yaml_names(directory) == ["rule_a.yaml"]
 
 
 def test_init_on_empty_tenant_changes_nothing(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -442,17 +444,18 @@ def test_init_with_thousands_of_rules(tmp_path: Path) -> None:
 def test_update_creates_rewrites_skips_and_keeps_local_only_files(tmp_path: Path) -> None:
     directory = tmp_path / "rules"
     directory.mkdir()
-    (directory / "my-name.yaml").write_text(to_yaml(_rule("changed", severity="SEV_020_LOW")), encoding="utf-8")
-    (directory / "same.yaml").write_text(to_yaml(_rule("same")), encoding="utf-8")
+    (directory / "rule_changed.yaml").write_text(to_yaml(_rule("changed", severity="SEV_020_LOW")), encoding="utf-8")
+    (directory / "rule_same.yaml").write_text(to_yaml(_rule("same")), encoding="utf-8")
     (directory / "local-only.yaml").write_text(to_yaml(_rule("local-only")), encoding="utf-8")
-    same_mtime = (directory / "same.yaml").stat().st_mtime_ns
+    same_mtime = (directory / "rule_same.yaml").stat().st_mtime_ns
     tenant = FakeTenant([_rule("changed"), _rule("same"), _rule("new")])
 
     get_correlations(tenant, directory, init=False)
 
-    assert _yaml_names(directory) == ["local-only.yaml", "my-name.yaml", "new.yaml", "same.yaml"]
-    assert parse_rule_text((directory / "my-name.yaml").read_text(encoding="utf-8"))["severity"] == "SEV_040_HIGH"
-    assert (directory / "same.yaml").stat().st_mtime_ns == same_mtime
+    assert _yaml_names(directory) == ["local-only.yaml", "rule_changed.yaml", "rule_new.yaml", "rule_same.yaml"]
+    changed = parse_rule_text((directory / "rule_changed.yaml").read_text(encoding="utf-8"))
+    assert changed["severity"] == "SEV_040_HIGH"
+    assert (directory / "rule_same.yaml").stat().st_mtime_ns == same_mtime
     # The versions file records the tenant, so a rule file never pulled stays "added" for status.
     assert load_versions(directory) == {r: rule_hash(_rule(r)) for r in ("changed", "same", "new")}
 
@@ -464,7 +467,7 @@ def test_update_removes_files_of_rules_deleted_in_the_tenant(tmp_path: Path) -> 
 
     get_correlations(FakeTenant([_rule("keep")]), directory, init=False)
 
-    assert _yaml_names(directory) == ["keep.yaml", "new-local.yaml"]  # a rule never pulled is not touched
+    assert _yaml_names(directory) == ["new-local.yaml", "rule_keep.yaml"]  # a rule never pulled is not touched
     # The deleted ID stays in the versions file, so status shows it deleted and a push to another tenant deletes it.
     assert load_versions(directory) == {"keep": rule_hash(_rule("keep")), "gone": rule_hash(_rule("gone"))}
 
@@ -472,11 +475,11 @@ def test_update_removes_files_of_rules_deleted_in_the_tenant(tmp_path: Path) -> 
 def test_update_recreates_a_file_deleted_locally(tmp_path: Path) -> None:
     directory = tmp_path / "rules"
     get_correlations(FakeTenant([_rule("a")]), directory, init=True)
-    (directory / "a.yaml").unlink()
+    (directory / "rule_a.yaml").unlink()
 
     get_correlations(FakeTenant([_rule("a")]), directory, init=False)
 
-    assert _yaml_names(directory) == ["a.yaml"]
+    assert _yaml_names(directory) == ["rule_a.yaml"]
 
 
 def test_init_forgets_rules_deleted_in_the_tenant(tmp_path: Path) -> None:
@@ -526,12 +529,12 @@ def test_update_ignores_formatting_only_differences(tmp_path: Path) -> None:
         "alert_fields: {alpha: a, zeta: z}\n"
         "mitre_defs: {'TA0006 - Credential Access': ['T1556 - Modify Authentication Process']}\n"
     )
-    (directory / "a.yaml").write_text(hand_written, encoding="utf-8")
+    (directory / "rule_a.yaml").write_text(hand_written, encoding="utf-8")
     before = _snapshot(directory)
 
     get_correlations(FakeTenant([_rule("a")]), directory, init=False)
 
-    assert _snapshot(directory)["a.yaml"] == before["a.yaml"]
+    assert _snapshot(directory)["rule_a.yaml"] == before["rule_a.yaml"]
 
 
 @pytest.mark.parametrize(
@@ -561,14 +564,85 @@ def test_update_stops_on_bad_local_files(tmp_path: Path, files: dict[str, str], 
     assert tenant.calls == []  # local files are checked before the tenant is read
 
 
-def test_update_does_not_overwrite_a_file_holding_another_rule(tmp_path: Path) -> None:
+def test_update_never_takes_the_file_of_a_rule_never_pulled(tmp_path: Path) -> None:
     directory = tmp_path / "rules"
     directory.mkdir()
-    (directory / "new.yaml").write_text(to_yaml(_rule("other")), encoding="utf-8")
+    local = to_yaml(_rule("other", name="Rule new"))
+    (directory / "rule_new.yaml").write_text(local, encoding="utf-8")
+
+    get_correlations(FakeTenant([_rule("new")]), directory, init=False)
+
+    assert _yaml_names(directory) == ["rule_new.yaml", "rule_new_2.yaml"]
+    assert (directory / "rule_new.yaml").read_text(encoding="utf-8") == local
+    assert parse_rule_text((directory / "rule_new_2.yaml").read_text(encoding="utf-8"))["global_rule_id"] == "new"
+
+
+def test_update_renames_the_file_of_a_renamed_rule(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("a", name="Okta MFA")]), directory, init=True)
+
+    with caplog.at_level(logging.INFO):
+        get_correlations(FakeTenant([_rule("a", name="Okta MFA bypass")]), directory, init=False)
+
+    assert _yaml_names(directory) == ["okta_mfa_bypass.yaml"]
+    assert parse_rule_text((directory / "okta_mfa_bypass.yaml").read_text(encoding="utf-8"))["name"] == (
+        "Okta MFA bypass"
+    )
+    assert "0 new, 0 changed, 1 renamed, 0 unchanged" in caplog.text
+
+
+def test_update_swaps_the_files_of_two_rules_that_swapped_names(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("a", name="First"), _rule("b", name="Second")]), directory, init=True)
+
+    get_correlations(FakeTenant([_rule("a", name="Second"), _rule("b", name="First")]), directory, init=False)
+
+    assert _yaml_names(directory) == ["first.yaml", "second.yaml"]
+    assert parse_rule_text((directory / "first.yaml").read_text(encoding="utf-8"))["global_rule_id"] == "b"
+    assert parse_rule_text((directory / "second.yaml").read_text(encoding="utf-8"))["global_rule_id"] == "a"
+
+
+def test_update_renames_a_file_whose_name_differs_only_in_case(tmp_path: Path) -> None:
+    """On macOS and Windows Okta.yaml and okta.yaml are one file: the rewrite keeps the old case, then it is fixed."""
+    directory = tmp_path / "rules"
+    directory.mkdir()
+    (directory / "Okta.yaml").write_text(to_yaml(_rule("a", name="Okta")), encoding="utf-8")
+
+    get_correlations(FakeTenant([_rule("a", name="Okta")]), directory, init=False)
+
+    assert [path.name for path in directory.glob("*.yaml")] == ["okta.yaml"]
+    assert parse_rule_text((directory / "okta.yaml").read_text(encoding="utf-8"))["global_rule_id"] == "a"
+
+
+def test_update_keeps_the_suffix_of_each_rule(tmp_path: Path) -> None:
+    """Two rules with the same name: their suffixes do not move when one changes or a third one comes."""
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("b", name="Okta"), _rule("c", name="Okta")]), directory, init=True)
+    assert _yaml_names(directory) == ["okta.yaml", "okta_2.yaml"]
+
+    tenant = FakeTenant([_rule("a", name="Okta"), _rule("b", name="Okta"), _rule("c", name="Okta", severity="X")])
+    get_correlations(tenant, directory, init=False)
+
+    ids = {
+        name: parse_rule_text((directory / name).read_text(encoding="utf-8"))["global_rule_id"]
+        for name in _yaml_names(directory)
+    }
+    assert ids == {"okta.yaml": "b", "okta_2.yaml": "c", "okta_3.yaml": "a"}
+
+
+def test_update_write_failure_removes_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rename writes the new file before the old one is removed: a failure never leaves a rule without a file."""
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("a", name="Old"), _rule("b", name="Gone")]), directory, init=True)
     before = _snapshot(directory)
 
-    with pytest.raises(ContentError, match=re.escape("new.yaml already exists")):
-        get_correlations(FakeTenant([_rule("new")]), directory, init=False)
+    def failing_write(_path: Path, _text: str) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(commands, "write_text_atomic", failing_write)
+
+    with pytest.raises(ContentError, match="No space left"):
+        get_correlations(FakeTenant([_rule("a", name="New")]), directory, init=False)
 
     assert _snapshot(directory) == before
 
@@ -578,7 +652,7 @@ def test_update_on_missing_folder_creates_it(tmp_path: Path) -> None:
 
     get_correlations(FakeTenant([_rule("a")]), directory, init=False)
 
-    assert _yaml_names(directory) == ["a.yaml"]
+    assert _yaml_names(directory) == ["rule_a.yaml"]
 
 
 # --- file format ---------------------------------------------------------------------------------------------------
@@ -638,7 +712,8 @@ def test_number_like_ids_stay_strings(tmp_path: Path, rule_id: str) -> None:
 
     get_correlations(FakeTenant([_rule(rule_id)]), directory, init=True)
 
-    assert parse_rule_text((directory / f"{rule_id}.yaml").read_text(encoding="utf-8"))["global_rule_id"] == rule_id
+    [path] = directory.glob("*.yaml")
+    assert parse_rule_text(path.read_text(encoding="utf-8"))["global_rule_id"] == rule_id
     assert load_versions(directory) == {rule_id: rule_hash(_rule(rule_id))}
 
 
@@ -647,7 +722,7 @@ def test_rule_id_is_never_written(tmp_path: Path) -> None:
 
     get_correlations(FakeTenant([_rule("a", rule_id=987654)]), directory, init=True)
 
-    text = (directory / "a.yaml").read_text(encoding="utf-8")
+    text = (directory / "rule_a.yaml").read_text(encoding="utf-8")
     assert "rule_id: 987654" not in text
     assert "987654" not in text
     assert "rule_id" not in parse_rule_text(text)
@@ -795,58 +870,99 @@ def test_cli_pull_init_refuses_to_clear_the_config_folder(
     assert session.urls == []
 
 
-# --- copied files: a renamed copy that kept the original global_rule_id ---------------------------------------------
+# --- file names: rule_file_names, snake_case, copies -----------------------------------------------------------------
 
 
-def test_duplicate_id_names_the_copy_and_suggests_its_own_id(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Okta MFA bypass", "okta_mfa_bypass"),
+        ("  Okta -- MFA (v2)!  ", "okta_mfa_v2"),
+        ("oktaMfaBypass", "okta_mfa_bypass"),
+        ("OktaMFABypass", "okta_mfa_bypass"),
+        ("S3Bucket public", "s3_bucket_public"),
+        ("already_snake_case", "already_snake_case"),
+        ("Détection Réseau", "detection_reseau"),
+        ("../../etc/passwd", "etc_passwd"),
+        (".hidden", "hidden"),
+        ("שלום", ""),
+        ("", ""),
+        ("---", ""),
+        ("a" * 150, "a" * 100),
+        ("a" * 99 + " b", "a" * 99),
+    ],
+)
+def test_snake_case(text: str, expected: str) -> None:
+    assert snake_case(text) == expected
+
+
+def test_file_names_follow_the_rule_name() -> None:
+    names = rule_file_names([_rule("a", name="Okta MFA bypass"), _rule("b", name="AWS root login")])
+
+    assert names == {"a": "okta_mfa_bypass.yaml", "b": "aws_root_login.yaml"}
+
+
+@pytest.mark.parametrize(
+    "name", ["שלום", "", "!!!", None, 42], ids=["non-ascii", "empty", "punctuation", "none", "int"]
+)
+def test_a_rule_without_a_usable_name_is_named_after_its_id(name: object) -> None:
+    assert rule_file_names([_rule("3f6c1d2e-8a4b", name=name)]) == {"3f6c1d2e-8a4b": "3f6c1d2e-8a4b.yaml"}
+
+
+def test_same_file_name_gets_a_suffix_in_id_order() -> None:
+    rules = [_rule("c", name="Okta MFA"), _rule("a", name="okta-mfa"), _rule("b", name="OKTA mfa")]
+
+    assert rule_file_names(rules) == {"a": "okta_mfa.yaml", "b": "okta_mfa_2.yaml", "c": "okta_mfa_3.yaml"}
+
+
+def test_file_names_are_compared_ignoring_case() -> None:
+    names = rule_file_names([_rule("a", name="Okta")], reserved=["OKTA.yaml"])
+
+    assert names == {"a": "okta_2.yaml"}
+
+
+def test_a_rule_keeps_its_current_file_when_it_still_fits() -> None:
+    rules = [_rule("a", name="Okta"), _rule("b", name="Okta")]
+
+    names = rule_file_names(rules, current={"a": "okta_2.yaml", "b": "okta.yaml"})
+
+    assert names == {"a": "okta_2.yaml", "b": "okta.yaml"}
+
+
+@pytest.mark.parametrize("current", ["okta_mfa.yaml", "okta_1.yaml", "okta_02.yaml", "okta_x.yaml", "Okta.yaml"])
+def test_a_current_file_that_does_not_fit_is_not_kept(current: str) -> None:
+    assert rule_file_names([_rule("a", name="Okta")], current={"a": current}) == {"a": "okta.yaml"}
+
+
+def test_an_exact_name_wins_over_a_suffix() -> None:
+    """okta_2.yaml is the exact name of "Okta 2" and a suffixed name of "Okta": "Okta 2" keeps it."""
+    rules = [_rule("a", name="Okta"), _rule("b", name="Okta 2")]
+
+    names = rule_file_names(rules, current={"a": "okta_2.yaml", "b": "okta_2.yaml"})
+
+    assert names == {"a": "okta.yaml", "b": "okta_2.yaml"}
+
+
+def test_duplicate_id_says_how_to_fix_a_copy(tmp_path: Path) -> None:
     (tmp_path / "okta_mfa.yaml").write_text(to_yaml(_rule("okta_mfa")), encoding="utf-8")
     (tmp_path / "okta_mfa_v2.yaml").write_text(to_yaml(_rule("okta_mfa", name="Copy")), encoding="utf-8")
 
     with pytest.raises(ContentError) as excinfo:
         load_local_rules(tmp_path)
 
-    message = str(excinfo.value)
-    assert "okta_mfa_v2.yaml looks like a copy: its file name does not match its global_rule_id" in message
-    assert "Give it its own global_rule_id and name, e.g. global_rule_id: okta_mfa_v2" in message
+    assert (
+        "okta_mfa_v2.yaml: global_rule_id 'okta_mfa' is also in okta_mfa.yaml; if one is a copy, give it its own "
+        "global_rule_id (cortex-sync utils uuid) and name"
+    ) in str(excinfo.value)
 
 
-@pytest.mark.parametrize(
-    "names",
-    [("a.yaml", "b.yaml"), ("okta mfa (copy).yaml", "okta_mfa.yaml")],
-    ids=["neither-matches", "copy-name-not-a-valid-id"],
-)
-def test_duplicate_id_hint_only_when_it_can_tell(tmp_path: Path, names: tuple[str, str]) -> None:
-    for name in names:
-        (tmp_path / name).write_text(to_yaml(_rule("okta_mfa", name=name)), encoding="utf-8")
-
-    with pytest.raises(ContentError) as excinfo:
-        load_local_rules(tmp_path)
-
-    message = str(excinfo.value)
-    if names[1] == "okta_mfa.yaml":  # one file matches: the copy is named, but its name cannot be suggested as an ID
-        assert "okta mfa (copy).yaml looks like a copy" in message
-        assert "e.g." not in message
-    else:
-        assert "looks like a copy" not in message
-
-
-def test_misnamed_file_warns_once_but_still_loads(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    (tmp_path / "good.yaml").write_text(to_yaml(_rule("good")), encoding="utf-8")
-    (tmp_path / "renamed.yaml").write_text(to_yaml(_rule("original")), encoding="utf-8")
+def test_a_file_not_named_after_its_rule_loads_without_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "anything.yaml").write_text(to_yaml(_rule("a")), encoding="utf-8")
 
     with caplog.at_level(logging.WARNING):
         rules = load_local_rules(tmp_path)
 
-    assert sorted(rules) == ["good", "original"]
-    assert caplog.messages == [
-        "renamed.yaml holds global_rule_id 'original'; name rule files <global_rule_id>.yaml to avoid mistakes"
-    ]
-
-
-def test_pull_update_warns_about_a_misnamed_file_only_once(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    (tmp_path / "renamed.yaml").write_text(to_yaml(_rule("a")), encoding="utf-8")
-
-    with caplog.at_level(logging.WARNING):
-        get_correlations(FakeTenant([_rule("a", name="changed")]), tmp_path, init=False)
-
-    assert sum("renamed.yaml holds" in message for message in caplog.messages) == 1
+    assert sorted(rules) == ["a"]
+    assert caplog.records == []

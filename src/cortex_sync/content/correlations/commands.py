@@ -18,6 +18,7 @@ from typing import Any
 from cortex_sync.common.exceptions import ContentError
 from cortex_sync.content.correlations.files import (
     GLOBAL_RULE_ID,
+    NAME,
     RULE_SUFFIX,
     VERSIONS_FILE,
     LocalRule,
@@ -29,7 +30,7 @@ from cortex_sync.content.correlations.files import (
     load_local_rules,
     load_versions,
     read_rule_file,
-    rule_file_name,
+    rule_file_names,
     rule_hash,
     same_rule,
     shown_path,
@@ -73,10 +74,9 @@ def get_correlations(
     """Pull every custom rule into ``directory``.
 
     ``init`` replaces the ``.yaml`` files with the tenant's rules (other files are kept). Otherwise (update) files are
-    created and
-    rewritten from the tenant, and files of rules deleted in the tenant are removed. Either way the versions file is
-    rewritten from the tenant's rules. Nothing on disk changes until the tenant has been read completely and every
-    check has passed.
+    created, rewritten and renamed from the tenant, and files of rules deleted in the tenant are removed. Either way
+    each file is named after its rule (see ``rule_file_names``) and the versions file is rewritten from the tenant's
+    rules. Nothing on disk changes until the tenant has been read completely and every check has passed.
     ``config_path`` is the config file in use; ``init`` refuses to clear a folder that holds it.
     ``max_workers`` tenant pages are read at the same time.
     """
@@ -95,8 +95,7 @@ def get_correlations(
         if init:
             _init(directory, remote)
         else:
-            _update(directory, remote, {rule_id: (lr.path, lr.content) for rule_id, lr in local.items()})
-            _remove_deleted(remote, local, versions)
+            _update(directory, remote, local, versions)
             _write_pulled_versions(directory, remote, versions)
     except OSError as exc:
         raise ContentError(f"Cannot write rule files in {directory}: {exc}") from exc
@@ -126,13 +125,13 @@ def _check_safe_to_clear(directory: Path, config_path: Path | None) -> None:
 
 
 def _check_remote_ids(remote: list[Rule]) -> None:
-    """Every ID must be a safe file name, and no two IDs may differ only in case (they would share one file on
-    case-insensitive file systems such as macOS and Windows)."""
+    """Every ID must be valid (it names the file of a rule without a usable name), and no two IDs may differ only in
+    case."""
     invalid = [rule for rule in remote if not is_valid_global_rule_id(rule[GLOBAL_RULE_ID])]
     if invalid:
-        names = ", ".join(f"{r.get('name', '<no name>')!r} ({GLOBAL_RULE_ID} {r[GLOBAL_RULE_ID]!r})" for r in invalid)
+        names = ", ".join(f"{r.get(NAME, '<no name>')!r} ({GLOBAL_RULE_ID} {r[GLOBAL_RULE_ID]!r})" for r in invalid)
         raise ContentError(
-            f"Cannot use these {GLOBAL_RULE_ID} values as file names (allowed: 1-64 of A-Z a-z 0-9 . _ -, "
+            f"Cannot use these {GLOBAL_RULE_ID} values (allowed: 1-64 of A-Z a-z 0-9 . _ -, "
             f"not starting with '.'); local files were not changed: {names}"
         )
     check_case_collisions(str(rule[GLOBAL_RULE_ID]) for rule in remote)
@@ -152,13 +151,14 @@ def _init(directory: Path, remote: list[Rule]) -> None:
     staging = Path(tempfile.mkdtemp(dir=target.parent, prefix=f".{target.name}-new-"))
     moved: list[Path] = []  # kept entries now in staging, to move back if the swap does not happen
     try:
-        dump_correlations(target, [(staging / rule_file_name(rule[GLOBAL_RULE_ID]), rule) for rule in remote])
+        names = rule_file_names(remote)
+        dump_correlations(target, [(staging / names[str(rule[GLOBAL_RULE_ID])], rule) for rule in remote])
         write_versions(staging, remote)
         if target.is_dir():
             others = _other_entries(target)
             _warn_about_other_entries(target, others)
             staging.chmod(stat.S_IMODE(target.stat().st_mode))  # keep the folder's permissions
-            for path in others:  # no name clash: staging holds only <id>.yaml files and the versions file
+            for path in others:  # no name clash: staging holds only .yaml files and the versions file
                 path.rename(staging / path.name)
                 moved.append(path)
             _swap(target, staging)
@@ -224,43 +224,74 @@ def _warn_about_other_entries(directory: Path, others: list[Path]) -> None:
     )
 
 
-def _update(directory: Path, remote: list[Rule], local: Mapping[str, tuple[Path, Rule]]) -> None:
-    """Create files for new rules and rewrite changed ones in place. Delete nothing.
+def _update(directory: Path, remote: list[Rule], local: Mapping[str, LocalRule], versions: Mapping[str, str]) -> None:
+    """Make the files match the tenant: create files for new rules, rewrite changed ones, rename the files of renamed
+    rules and remove the files of rules deleted in the tenant.
 
-    A new rule's file name must not already be taken by a file that holds another rule (or differs only in case).
+    Deleted in the tenant: in the versions file (pulled before) but no longer in the tenant. Files of rules never
+    pulled (new local rules, not in the versions file) are kept, and their names are not given to tenant rules.
+    Every file is written before any is removed, so a failure part way leaves duplicate IDs (which stop the next
+    command) rather than a missing rule (which push would delete from the tenant).
     """
-    existing_names = {path.name.casefold(): path for path in yaml_files(directory)}
-    writes: list[tuple[Path, Rule]] = []
-    created = updated = unchanged = 0
-    for rule in remote:
-        rule_id = rule[GLOBAL_RULE_ID]
-        if rule_id in local:
-            path, content = local[rule_id]
-            if same_rule(content, rule):
-                unchanged += 1
-                continue
-            logger.debug("Rule %s changed in the tenant; rewriting %s", rule_id, path.name)
-            writes.append((path, rule))
-            updated += 1
-            continue
-        target = directory / rule_file_name(rule_id)
-        taken = existing_names.get(target.name.casefold())
-        if taken is not None:
-            raise ContentError(
-                f"Cannot create {target.name} for new rule {rule_id!r}: {taken.name} already exists and holds "
-                f"another rule; local files were not changed"
-            )
-        logger.debug("Rule %s is new; creating %s", rule_id, target.name)
-        existing_names[target.name.casefold()] = target
-        writes.append((target, rule))
-        created += 1
+    in_tenant = {str(rule[GLOBAL_RULE_ID]) for rule in remote}
+    deleted = sorted(rule_id for rule_id in versions.keys() & local.keys() if rule_id not in in_tenant)
+    never_pulled = [rule for rule_id, rule in local.items() if rule_id not in in_tenant and rule_id not in versions]
+    names = rule_file_names(
+        remote,
+        current={rule_id: rule.path.name for rule_id, rule in local.items() if rule_id in in_tenant},
+        reserved=(rule.path.name for rule in never_pulled),
+    )
 
-    logger.info("Rules: %d new, %d changed, %d unchanged", created, updated, unchanged)
+    writes: list[tuple[Path, Rule]] = []
+    stale: list[Path] = []  # old files of renamed rules, files of deleted rules
+    created = updated = renamed = unchanged = 0
+    for rule in remote:
+        rule_id = str(rule[GLOBAL_RULE_ID])
+        target = directory / names[rule_id]
+        existing = local.get(rule_id)
+        if existing is None:
+            logger.debug("Rule %s is new; creating %s", rule_id, target.name)
+            created += 1
+        elif existing.path.name != target.name:
+            logger.debug("Rule %s was renamed in the tenant; moving %s to %s", rule_id, existing.path.name, target.name)
+            stale.append(existing.path)
+            renamed += 1
+        elif not same_rule(existing.content, rule):
+            logger.debug("Rule %s changed in the tenant; rewriting %s", rule_id, target.name)
+            updated += 1
+        else:
+            unchanged += 1
+            continue
+        writes.append((target, rule))
+    for rule_id in deleted:
+        logger.info("Rule %s was deleted in the tenant; removing %s", rule_id, local[rule_id].path.name)
+        stale.append(local[rule_id].path)
+
+    logger.info("Rules: %d new, %d changed, %d renamed, %d unchanged", created, updated, renamed, unchanged)
     if writes:
         directory.mkdir(parents=True, exist_ok=True)
         dump_correlations(directory, writes)
-    else:
+    elif not stale:
         logger.info("Local files are up to date")
+    _remove_stale(stale, [path for path, _ in writes])
+
+
+def _remove_stale(stale: list[Path], written: list[Path]) -> None:
+    """Remove the files no rule uses any more, after the new files were written.
+
+    A stale file another rule was just written to is kept. On a case-insensitive file system (macOS, Windows) a
+    stale ``Okta.yaml`` and a written ``okta.yaml`` are one file that kept the old case: it is renamed to the new one.
+    """
+    written_names = {path.name for path in written}
+    by_casefold = {path.name.casefold(): path for path in written}
+    for path in stale:
+        if path.name in written_names:
+            continue
+        target = by_casefold.get(path.name.casefold())
+        if target is not None and path.exists() and path.samefile(target):
+            path.rename(target)  # fix the case
+        else:
+            path.unlink(missing_ok=True)
 
 
 def dump_correlations(directory: Path, writes: list[tuple[Path, Rule]]) -> None:
@@ -268,16 +299,6 @@ def dump_correlations(directory: Path, writes: list[tuple[Path, Rule]]) -> None:
     logger.info("Writing %d rule files to %s", len(writes), directory)
     for path, rule in writes:
         write_text_atomic(path, to_yaml(rule))
-
-
-def _remove_deleted(remote: list[Rule], local: Mapping[str, LocalRule], versions: Mapping[str, str]) -> None:
-    """Remove the files of rules deleted in the tenant: in the versions file (pulled before) but no longer in the
-    tenant. Files of rules never pulled (new local rules, not in the versions file) are kept."""
-    in_tenant = {str(rule[GLOBAL_RULE_ID]) for rule in remote}
-    gone = sorted(rule_id for rule_id in versions.keys() & local.keys() if rule_id not in in_tenant)
-    for rule_id in gone:
-        logger.info("Rule %s was deleted in the tenant; removing %s", rule_id, local[rule_id].path.name)
-        local[rule_id].path.unlink()
 
 
 def _write_pulled_versions(directory: Path, remote: list[Rule], versions: Mapping[str, str]) -> None:
@@ -290,32 +311,42 @@ def _write_pulled_versions(directory: Path, remote: list[Rule], versions: Mappin
         logger.debug("Updated the versions file: %d tenant rules, %d deleted in the tenant", len(hashes), len(kept))
 
 
-def new(directory: Path) -> None:
-    """Create ``<new uuid>.yaml`` in ``directory`` with the fields of the first readable rule file, every value empty
-    except the new ``global_rule_id``. Does nothing (and suggests ``pull --init``) when there is no rule file to copy.
-    Needs no tenant: no instance, URL, key or API call."""
-    template = None
-    for path in yaml_files(directory):
+def new(directory: Path, name: str) -> None:
+    """Create a rule file named after ``name`` (see ``rule_file_names``) in ``directory``, with the fields of the first
+    readable rule file, every value empty except a new ``global_rule_id`` (a UUID) and ``name``.
+
+    Raises ContentError when ``name`` is empty or another rule file already has it. Does nothing (and suggests
+    ``pull --init``) when there is no rule file to copy. Never overwrites a file. Needs no tenant: no instance, URL,
+    key or API call.
+    """
+    name = name.strip()
+    if not name:
+        raise ContentError("The rule name is empty; give it with -n NAME")
+    paths = yaml_files(directory)
+    rules: list[LocalRule] = []
+    for path in paths:
         try:
-            template = read_rule_file(path)
-            break
+            rules.append(read_rule_file(path))
         except ContentError as exc:
-            logger.warning("Skipping %s as a template: %s", path.name, exc)
-    if template is None:
+            logger.warning("Skipping %s: %s", path.name, exc)
+    if not rules:
         logger.info(
             "No rule files in %s to copy the fields from; run 'cortex-sync correlations pull --init' first",
             shown_path(directory),
         )
         return
+    for rule in rules:
+        if rule.content.get(NAME) == name:
+            raise ContentError(f"{shown_path(rule.path)} already has the name {name!r}; rule names must be unique")
     rule_id = str(uuid.uuid4())
-    target = directory / rule_file_name(rule_id)
-    if target.exists():  # a UUID v4 clash: practically impossible, but never overwrite
-        raise ContentError(f"{shown_path(target)} already exists; run the command again")
+    content = blank_rule(rules[0].content, rule_id, name)
+    target = directory / rule_file_names([content], reserved=(path.name for path in paths))[rule_id]
     try:
-        write_text_atomic(target, to_yaml(blank_rule(template.content, rule_id)))
+        with target.open("x", encoding="utf-8", newline="\n") as handle:  # "x": never overwrite
+            handle.write(to_yaml(content))
     except OSError as exc:
-        raise ContentError(f"Cannot write {shown_path(target)}: {exc}") from exc
-    logger.info("Created new rule template file %s", shown_path(target))
+        raise ContentError(f"Cannot create {shown_path(target)}: {exc}") from exc
+    logger.info("Created new rule file %s", shown_path(target))
 
 
 def status(directory: Path, *, detailed: bool = False) -> None:

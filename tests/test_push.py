@@ -17,7 +17,7 @@ import pytest
 
 from cortex_sync.common.exceptions import PushAbortedError
 from cortex_sync.content.correlations.commands import get_correlations
-from cortex_sync.content.correlations.files import VERSIONS_FILE, to_yaml
+from cortex_sync.content.correlations.files import VERSIONS_FILE, rule_file_names, to_yaml
 from cortex_sync.content.correlations.push import update_remote_correlations
 from cortex_sync.core.cortex_api.client import VerifyResult
 
@@ -85,7 +85,8 @@ def _push(tenant: Tenant, directory: Path, **kwargs: Any) -> int:  # noqa: ANN40
 
 def _write(directory: Path, rule: Rule) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / f"{rule['global_rule_id']}.yaml").write_text(to_yaml(rule), encoding="utf-8")
+    file_name = rule_file_names([rule])[rule["global_rule_id"]]  # the name pull gives it
+    (directory / file_name).write_text(to_yaml(rule), encoding="utf-8")
 
 
 def _snapshot(directory: Path) -> dict[str, bytes]:
@@ -171,7 +172,7 @@ def test_rule_only_in_another_tenant_is_created(rules_dir: Path) -> None:  # F: 
 def test_file_deleted_in_git_deletes_the_rule(rules_dir: Path) -> None:  # A5
     tenant = Tenant(_rule("a"), _rule("b"))
     _pull(tenant, rules_dir)
-    (rules_dir / "b.yaml").unlink()
+    (rules_dir / "rule_b.yaml").unlink()
 
     assert _push(tenant, rules_dir) == 0
 
@@ -182,7 +183,7 @@ def test_file_deleted_in_git_deletes_the_rule(rules_dir: Path) -> None:  # A5
 def test_rule_recreated_in_the_ui_after_the_delete_is_kept(rules_dir: Path) -> None:  # A6
     tenant = Tenant(_rule("a"), _rule("b"))
     _pull(tenant, rules_dir)
-    (rules_dir / "b.yaml").unlink()
+    (rules_dir / "rule_b.yaml").unlink()
     _push(tenant, rules_dir)
     tenant.rules["b2"] = _rule("b2", name="Rule b")  # recreated in the UI: the UI gives it a new global_rule_id
 
@@ -205,7 +206,7 @@ def test_rule_created_in_the_ui_and_never_pulled_is_not_touched(rules_dir: Path)
 def test_deleted_in_git_and_in_the_ui_sends_nothing(rules_dir: Path) -> None:  # A10
     tenant = Tenant(_rule("a"), _rule("b"))
     _pull(tenant, rules_dir)
-    (rules_dir / "b.yaml").unlink()
+    (rules_dir / "rule_b.yaml").unlink()
     del tenant.rules["b"]
 
     assert _push(tenant, rules_dir) == 0
@@ -241,7 +242,7 @@ def test_an_invalid_rule_stops_the_push_before_any_write(rules_dir: Path) -> Non
     _pull(tenant, rules_dir)
     _write(rules_dir, _rule("a", severity="SEV_020_LOW"))
     _write(rules_dir, _rule("bad"))
-    (rules_dir / "b.yaml").unlink()
+    (rules_dir / "rule_b.yaml").unlink()
 
     with pytest.raises(PushAbortedError, match=r"(?s)before writing anything.*1 rule is not valid.*bad: XQL error"):
         _push(tenant, rules_dir)
@@ -295,7 +296,7 @@ def test_push_never_changes_local_files(rules_dir: Path) -> None:
     _pull(tenant, rules_dir)
     _write(rules_dir, _rule("a", severity="SEV_020_LOW"))
     _write(rules_dir, _rule("new"))
-    (rules_dir / "b.yaml").unlink()
+    (rules_dir / "rule_b.yaml").unlink()
     before = _snapshot(rules_dir)
 
     assert _push(tenant, rules_dir) == 0
@@ -311,7 +312,7 @@ def test_ci_and_local_give_the_same_result(tmp_path: Path) -> None:
     _pull(source, laptop)
     _write(laptop, _rule("a", severity="SEV_020_LOW"))
     _write(laptop, _rule("new"))
-    (laptop / "b.yaml").unlink()
+    (laptop / "rule_b.yaml").unlink()
     ci.mkdir()
     for path in laptop.iterdir():
         (ci / path.name).write_bytes(path.read_bytes())

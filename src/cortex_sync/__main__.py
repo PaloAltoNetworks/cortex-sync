@@ -80,7 +80,7 @@ _COMMANDS: dict[tuple[str, str], _CommandHelp] = {
         "global_rule_id of a new rule. No config file or API call needed.",
         examples=(
             ("Print a new ID", f"{_PROG} utils uuid"),
-            ("Start a new rule file named after it", f"cp my_rule.yaml rules/$({_PROG} utils uuid).yaml"),
+            ("Give a copied rule its own ID", f"{_PROG} utils uuid  # paste it as global_rule_id"),
         ),
     ),
     ("correlations", "pull"): _CommandHelp(
@@ -168,13 +168,14 @@ _COMMANDS: dict[tuple[str, str], _CommandHelp] = {
         ),
     ),
     ("correlations", "new"): _CommandHelp(
-        usage="",
-        summary="Create an empty rule file with a new global_rule_id",
-        description="Copy the fields of the first rule file into <new id>.yaml in the rules\n"
-        "folder, with every value empty except a new global_rule_id. Fill in the\n"
+        usage="-n NAME",
+        summary="Create an empty rule file with a name and a new ID",
+        description="Copy the fields of the first rule file into a new file in the rules folder,\n"
+        "named after the rule name in snake case (e.g. okta_mfa_bypass.yaml), with\n"
+        "every value empty except the name and a new global_rule_id. Fill in the\n"
         "fields before verify or push. Needs no tenant settings and makes no API call.",
         examples=(
-            ("Create a new rule file", f"{_PROG} correlations new"),
+            ("Create a new rule file", f'{_PROG} correlations new -n "Okta MFA bypass"'),
             ("See it as an added rule", f"{_PROG} correlations status --detailed"),
         ),
     ),
@@ -347,7 +348,7 @@ def _diagnose_auth_mode(cfg: AppConfig, original: ApiError) -> None:
 
 
 def _correlations_new(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    correlations.new(_rules_dir(args))
+    correlations.new(_rules_dir(args), args.name)
 
 
 def _correlations_pull(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -463,6 +464,11 @@ def _pull_flags(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _new_flags(parser: argparse.ArgumentParser) -> None:
+    flags = parser.add_argument_group("Flags")
+    flags.add_argument("-n", "--name", metavar="NAME", required=True, help="Name of the new rule; also names its file")
+
+
 def _status_flags(parser: argparse.ArgumentParser) -> None:
     flags = parser.add_argument_group("Flags")
     flags.add_argument("--detailed", action="store_true", help="Also list each changed rule and how it changed")
@@ -568,7 +574,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_command(corr_commands, "correlations", "push", _correlations_push, _push_flags)
     _add_command(corr_commands, "correlations", "verify", _correlations_verify, _verify_flags)
     _add_command(corr_commands, "correlations", "test", _correlations_test, _test_flags)
-    _add_command(corr_commands, "correlations", "new", _correlations_new, uses_instance=False)
+    _add_command(corr_commands, "correlations", "new", _correlations_new, _new_flags, uses_instance=False)
 
     utils_commands = _add_group(groups, "utils")
     _add_command(utils_commands, "utils", "uuid", _utils_uuid, uses_config=False)

@@ -11,7 +11,7 @@ import pytest
 
 from cortex_sync.__main__ import main
 from cortex_sync.content.correlations import commands as correlations
-from cortex_sync.content.correlations.files import is_valid_global_rule_id
+from cortex_sync.content.correlations.files import is_valid_global_rule_id, parse_rule_text, to_yaml
 from cortex_sync.core.config import AppConfig, load_config
 
 type Runner = Callable[[list[str]], tuple[int, str]]
@@ -599,3 +599,115 @@ def test_uuid_only_lives_under_utils(run: Runner, args: list[str]) -> None:
 
     assert code == 2
     assert "invalid choice: 'uuid'" in output
+
+
+# --- correlations new ----------------------------------------------------------------------------------------------
+
+
+def _rules_folder(tmp_path: Path, *rules: tuple[str, dict[str, object]]) -> Path:
+    """A config file and a rules folder holding ``(file name, rule)`` files."""
+    _write_config(tmp_path, "dev")
+    folder = tmp_path / "content" / "correlations"
+    folder.mkdir(parents=True)
+    for file_name, rule in rules:
+        (folder / file_name).write_text(to_yaml(rule), encoding="utf-8")
+    return folder
+
+
+_TEMPLATE = {"global_rule_id": "okta", "name": "Okta", "severity": "SEV_040_HIGH", "xql_query": "dataset = x\n"}
+
+
+def test_new_creates_a_file_named_after_the_rule(tmp_path: Path, run: Runner) -> None:
+    folder = _rules_folder(tmp_path, ("okta.yaml", _TEMPLATE))
+
+    code, output = run(["correlations", "new", "-n", "  AWS Root-Login (console)  "])
+
+    assert code == 0, output
+    assert "Created new rule file content/correlations/aws_root_login_console.yaml" in output
+    rule = parse_rule_text((folder / "aws_root_login_console.yaml").read_text(encoding="utf-8"))
+    assert list(rule) == ["global_rule_id", "name", "severity", "xql_query"]  # the template's fields and order
+    assert rule["name"] == "AWS Root-Login (console)"
+    assert uuid.UUID(rule["global_rule_id"]).version == 4
+    assert rule["severity"] is None
+    assert rule["xql_query"] is None
+
+
+def test_new_long_option_and_status_shows_it_added(tmp_path: Path, run: Runner) -> None:
+    _rules_folder(tmp_path, ("okta.yaml", _TEMPLATE))
+
+    assert run(["correlations", "new", "--name", "Second rule"])[0] == 0
+    code, output = run(["correlations", "status"])
+
+    assert code == 0, output
+    assert "Added: 2, Modified: 0, Deleted: 0" in output  # no versions file: both count as added
+
+
+def test_new_needs_a_name(tmp_path: Path, run: Runner) -> None:
+    _rules_folder(tmp_path, ("okta.yaml", _TEMPLATE))
+
+    code, output = run(["correlations", "new"])
+
+    assert code == 2
+    assert "the following arguments are required: -n/--name" in output
+
+
+def test_new_refuses_an_empty_name(tmp_path: Path, run: Runner) -> None:
+    folder = _rules_folder(tmp_path, ("okta.yaml", _TEMPLATE))
+
+    code, output = run(["correlations", "new", "-n", "   "])
+
+    assert code == 1
+    assert "The rule name is empty" in output
+    assert sorted(path.name for path in folder.iterdir()) == ["okta.yaml"]
+
+
+def test_new_refuses_a_name_another_rule_has(tmp_path: Path, run: Runner) -> None:
+    folder = _rules_folder(tmp_path, ("okta.yaml", _TEMPLATE))
+
+    code, output = run(["correlations", "new", "-n", "Okta"])
+
+    assert code == 1
+    assert "content/correlations/okta.yaml already has the name 'Okta'" in output
+    assert sorted(path.name for path in folder.iterdir()) == ["okta.yaml"]
+
+
+def test_new_adds_a_suffix_when_the_file_name_is_taken(tmp_path: Path, run: Runner) -> None:
+    folder = _rules_folder(tmp_path, ("okta.yaml", _TEMPLATE), ("okta_2.yaml", {**_TEMPLATE, "global_rule_id": "x"}))
+
+    code, output = run(["correlations", "new", "-n", "OKTA"])  # another name, the same file name
+
+    assert code == 0, output
+    assert sorted(path.name for path in folder.iterdir()) == ["okta.yaml", "okta_2.yaml", "okta_3.yaml"]
+
+
+def test_new_with_a_name_without_ascii_letters_uses_the_id(tmp_path: Path, run: Runner) -> None:
+    folder = _rules_folder(tmp_path, ("okta.yaml", _TEMPLATE))
+
+    code, output = run(["correlations", "new", "-n", "כלל חדש"])
+
+    assert code == 0, output
+    [created] = [path for path in folder.iterdir() if path.name != "okta.yaml"]
+    rule = parse_rule_text(created.read_text(encoding="utf-8"))
+    assert created.name == f"{rule['global_rule_id']}.yaml"
+    assert rule["name"] == "כלל חדש"
+
+
+def test_new_skips_unreadable_files(tmp_path: Path, run: Runner) -> None:
+    folder = _rules_folder(tmp_path, ("b.yaml", _TEMPLATE))
+    (folder / "a.yaml").write_text("name: [unclosed\n", encoding="utf-8")
+
+    code, output = run(["correlations", "new", "-n", "New one"])
+
+    assert code == 0, output
+    assert "Skipping a.yaml: cannot be read as YAML" in output
+    assert (folder / "new_one.yaml").is_file()
+
+
+def test_new_without_rule_files_creates_nothing(tmp_path: Path, run: Runner) -> None:
+    folder = _rules_folder(tmp_path)
+
+    code, output = run(["correlations", "new", "-n", "New one"])
+
+    assert code == 0, output
+    assert "run 'cortex-sync correlations pull --init' first" in output
+    assert list(folder.iterdir()) == []

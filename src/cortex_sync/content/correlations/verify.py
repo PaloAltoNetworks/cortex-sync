@@ -25,14 +25,13 @@ from typing import Any, Protocol
 
 from cortex_sync.common.exceptions import ApiError, ContentError
 from cortex_sync.content.correlations.files import (
+    DUPLICATE_ID_HINT,
     GLOBAL_RULE_ID,
-    copy_hint,
     find_rule_file,
     normalize,
     not_found_hint,
     read_rule_file,
     shown_path,
-    warn_if_misnamed,
     yaml_files,
 )
 from cortex_sync.core.cortex_api.client import INVALID, VERIFY_MAX_RULES, VerifyResult
@@ -121,7 +120,6 @@ def _load(path: Path, directory: Path) -> VerifyItem:
         rule = read_rule_file(path)
     except ContentError as exc:
         return VerifyItem(path, status=FAILED, details=str(exc))
-    warn_if_misnamed(rule)
     return VerifyItem(path, global_rule_id=rule.global_rule_id, content=rule.content)
 
 
@@ -140,8 +138,7 @@ def _check_duplicates(items: Iterable[VerifyItem]) -> None:
         name = item.content.get("name")
         if first is not item:
             if first.global_rule_id == item.global_rule_id:
-                hint = copy_hint((first.path, item.path), item.global_rule_id)
-                _fail_locally(item, f"the same {GLOBAL_RULE_ID} as {shown_path(first.path)}{hint}")
+                _fail_locally(item, f"the same {GLOBAL_RULE_ID} as {shown_path(first.path)}{DUPLICATE_ID_HINT}")
             else:
                 _fail_locally(
                     item, f"an ID differing only in case from the {GLOBAL_RULE_ID} of {shown_path(first.path)}"

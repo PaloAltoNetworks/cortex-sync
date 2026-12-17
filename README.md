@@ -76,10 +76,10 @@ Commit `correlations/` as a whole, including the hidden `.correlations-versions`
 ```bash
 cortex-sync correlations pull --update       # bring in the tenant's latest rules
 git switch -c add-okta-rule
-cortex-sync correlations new                 # correlations/<new id>.yaml with empty fields; fill them in
+cortex-sync correlations new -n "Okta MFA bypass"   # correlations/okta_mfa_bypass.yaml; fill in the fields
 cortex-sync correlations status --detailed   # what you added, changed and deleted
 cortex-sync correlations verify --all        # ask the tenant whether it would accept the rules
-cortex-sync correlations test -f <id>.yaml --relative-time 1d
+cortex-sync correlations test -f okta_mfa_bypass.yaml --relative-time 1d
 git add correlations && git commit -m "Add Okta rule" && git push
 ```
 
