@@ -1,8 +1,8 @@
 # Copyright 2026 Palo Alto Networks, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for ``correlations push``: plan by ``global_rule_id``, deletes from the versions file, validation before any
-write, partial failures, and that push never changes local files.
+"""Tests for ``correlations push``: plan by ``global_rule_id``, deletes from the versions file, the guard against
+deleting every rule, validation before any write, partial failures, and the versions file push writes.
 
 The tenant is a fake client holding rules in memory (the network edge); the files and the versions file are real.
 The scenario IDs in the comments (A5, B1 ...) label the cases from the push design; each test's name says what it
@@ -16,8 +16,16 @@ from typing import Any
 import pytest
 
 from cortex_sync.common.exceptions import PushAbortedError
-from cortex_sync.content.correlations.commands import get_correlations
-from cortex_sync.content.correlations.files import VERSIONS_FILE, rule_file_names, to_yaml
+from cortex_sync.content.correlations import push as push_module
+from cortex_sync.content.correlations.commands import get_correlations, status
+from cortex_sync.content.correlations.files import (
+    DELETED,
+    VERSIONS_FILE,
+    load_versions,
+    rule_file_names,
+    rule_hash,
+    to_yaml,
+)
 from cortex_sync.content.correlations.push import update_remote_correlations
 from cortex_sync.core.cortex_api.client import VerifyResult
 
@@ -291,7 +299,7 @@ def test_rerun_after_a_partial_failure_sends_only_what_still_differs(rules_dir: 
     assert tenant.writes == [("insert", ["b"])]
 
 
-def test_push_never_changes_local_files(rules_dir: Path) -> None:
+def test_push_changes_only_the_versions_file(rules_dir: Path) -> None:
     tenant = Tenant(_rule("a"), _rule("b"))
     _pull(tenant, rules_dir)
     _write(rules_dir, _rule("a", severity="SEV_020_LOW"))
@@ -301,8 +309,206 @@ def test_push_never_changes_local_files(rules_dir: Path) -> None:
 
     assert _push(tenant, rules_dir) == 0
 
+    after = _snapshot(rules_dir)
+    assert {name: data for name, data in after.items() if name != VERSIONS_FILE} == {
+        name: data for name, data in before.items() if name != VERSIONS_FILE
+    }
+    assert load_versions(rules_dir) == {
+        "a": rule_hash(_rule("a", severity="SEV_020_LOW")),
+        "b": DELETED,
+        "new": rule_hash(_rule("new")),
+    }
+
+
+# --- the versions file after a push -----------------------------------------------------------------------------------
+
+
+def _status(directory: Path, capsys: pytest.CaptureFixture[str]) -> str:
+    capsys.readouterr()
+    status(directory)
+    return capsys.readouterr().out.strip()
+
+
+def test_status_is_clean_after_a_push(rules_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    tenant = Tenant(_rule("a"), _rule("b"))
+    _pull(tenant, rules_dir)
+    _write(rules_dir, _rule("a", severity="SEV_020_LOW"))
+    _write(rules_dir, _rule("new"))
+    (rules_dir / "rule_b.yaml").unlink()
+
+    _push(tenant, rules_dir)
+
+    assert _status(rules_dir, capsys) == "Added: 0, Modified: 0, Deleted: 0"
+
+
+def test_a_rule_created_by_push_is_deleted_when_its_file_is_deleted(rules_dir: Path) -> None:
+    tenant = Tenant(_rule("a"))
+    _pull(tenant, rules_dir)
+    _write(rules_dir, _rule("new"))
+    _push(tenant, rules_dir)
+    (rules_dir / "rule_new.yaml").unlink()
+
+    assert _push(tenant, rules_dir) == 0
+
+    assert set(tenant.rules) == {"a"}
+
+
+def test_a_deleted_rule_that_comes_back_in_the_tenant_is_deleted_again(rules_dir: Path) -> None:
+    tenant = Tenant(_rule("a"), _rule("b"))
+    _pull(tenant, rules_dir)
+    (rules_dir / "rule_b.yaml").unlink()
+    _push(tenant, rules_dir)
+    tenant.rules["b"] = _rule("b")  # pushed back from an old branch, or inserted with the same ID: Git wins
+    tenant.writes.clear()
+
+    assert _push(tenant, rules_dir) == 0
+
+    assert tenant.writes == [("delete", ["b"])]
+    assert load_versions(rules_dir)["b"] == DELETED
+
+
+def test_a_deleted_rule_is_deleted_in_the_next_tenant(rules_dir: Path) -> None:  # dev -> prod, both pushed from Git
+    dev, prod = Tenant(_rule("a"), _rule("b")), Tenant(_rule("a"), _rule("b"))
+    _pull(dev, rules_dir)
+    (rules_dir / "rule_b.yaml").unlink()
+    _push(dev, rules_dir)  # marks b deleted
+
+    assert _push(prod, rules_dir) == 0
+
+    assert set(prod.rules) == {"a"}
+
+
+def test_restoring_the_file_of_a_deleted_rule_recreates_it(rules_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    tenant = Tenant(_rule("a"), _rule("b"))
+    _pull(tenant, rules_dir)
+    (rules_dir / "rule_b.yaml").unlink()
+    _push(tenant, rules_dir)
+    _write(rules_dir, _rule("b"))
+
+    assert _status(rules_dir, capsys) == "Added: 1, Modified: 0, Deleted: 0"
+    assert _push(tenant, rules_dir) == 0
+
+    assert "b" in tenant.rules
+    assert load_versions(rules_dir)["b"] == rule_hash(_rule("b"))
+
+
+def test_failed_and_skipped_rules_keep_their_line(rules_dir: Path) -> None:
+    tenant = Tenant(_rule("a"), _rule("b"), fail_insert=["a"])
+    _pull(tenant, rules_dir)
+    pulled = load_versions(rules_dir)
+    _write(rules_dir, _rule("a", severity="SEV_020_LOW"))
+    _write(rules_dir, _rule("c"))
+    (rules_dir / "rule_b.yaml").unlink()
+
+    assert _push(tenant, rules_dir, batch_size=1, fail_fast=True) == 1
+
+    versions = load_versions(rules_dir)
+    assert versions["a"] == pulled["a"]  # failed: sent again next time
+    assert "c" not in versions  # skipped by --fail-fast
+    assert versions["b"] == pulled["b"]  # skipped by --fail-fast
+    assert "b" in tenant.rules
+
+
+def test_a_rule_already_identical_in_the_tenant_gets_its_hash(rules_dir: Path) -> None:
+    tenant = Tenant(_rule("a"))
+    _write(rules_dir, _rule("a"))  # no versions file: e.g. a CI push whose versions file was not committed
+
+    assert _push(tenant, rules_dir) == 0
+
+    assert tenant.writes == []
+    assert load_versions(rules_dir) == {"a": rule_hash(_rule("a"))}
+
+
+def test_deleted_in_git_and_already_gone_from_the_tenant_is_marked(rules_dir: Path) -> None:
+    tenant = Tenant(_rule("a"), _rule("b"))
+    _pull(tenant, rules_dir)
+    (rules_dir / "rule_b.yaml").unlink()
+    del tenant.rules["b"]
+
+    assert _push(tenant, rules_dir) == 0
+
+    assert tenant.writes == []
+    assert load_versions(rules_dir)["b"] == DELETED
+
+
+def test_nothing_to_do_does_not_touch_the_versions_file(rules_dir: Path) -> None:
+    tenant = Tenant(_rule("a"))
+    _pull(tenant, rules_dir)
+    before = (rules_dir / VERSIONS_FILE).stat().st_mtime_ns
+
+    assert _push(tenant, rules_dir) == 0
+
+    assert (rules_dir / VERSIONS_FILE).stat().st_mtime_ns == before
+
+
+def test_a_versions_file_that_cannot_be_written_exits_1_and_a_rerun_fixes_it(
+    rules_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant = Tenant(_rule("a"))
+    _pull(tenant, rules_dir)
+    _write(rules_dir, _rule("new"))
+
+    def fail(*_args: Any) -> bool:  # noqa: ANN401
+        raise PermissionError("read-only")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(push_module, "write_version_hashes", fail)
+        assert _push(tenant, rules_dir) == 1
+    assert "new" in tenant.rules
+    tenant.writes.clear()
+
+    assert _push(tenant, rules_dir) == 0
+
+    assert tenant.writes == []  # nothing sent again
+    assert load_versions(rules_dir)["new"] == rule_hash(_rule("new"))
+
+
+# --- deleting every rule ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("how", ["delete", "rename"])
+def test_no_rule_file_left_stops_the_push(rules_dir: Path, how: str) -> None:
+    tenant = Tenant(_rule("a"), _rule("b"))
+    _pull(tenant, rules_dir)
+    for path in rules_dir.glob("*.yaml"):
+        if how == "delete":
+            path.unlink()
+        else:
+            path.rename(path.with_suffix(".yml"))
+    before = _snapshot(rules_dir)
+
+    with pytest.raises(PushAbortedError, match=r"no rule file is left for all 2 rules.*--allow-delete-all"):
+        _push(tenant, rules_dir)
+
+    assert tenant.writes == []
     assert _snapshot(rules_dir) == before
-    assert VERSIONS_FILE in before
+
+
+def test_allow_delete_all_deletes_every_rule(rules_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    tenant = Tenant(_rule("a"), _rule("b"), _rule("ui"))
+    _pull(tenant, rules_dir)
+    tenant.rules["never-pulled"] = _rule("never-pulled")
+    for path in rules_dir.glob("*.yaml"):
+        path.unlink()
+
+    assert _push(tenant, rules_dir, allow_delete_all=True) == 0
+
+    assert set(tenant.rules) == {"never-pulled"}
+    assert load_versions(rules_dir) == dict.fromkeys(("a", "b", "ui"), DELETED)
+    assert _status(rules_dir, capsys) == "Added: 0, Modified: 0, Deleted: 0"
+    tenant.writes.clear()
+    assert _push(tenant, rules_dir) == 0  # nothing left to delete: the guard does not stop it
+    assert tenant.writes == []
+
+
+def test_deleting_some_rules_needs_no_flag(rules_dir: Path) -> None:
+    tenant = Tenant(_rule("a"), _rule("b"))
+    _pull(tenant, rules_dir)
+    (rules_dir / "rule_b.yaml").unlink()
+
+    assert _push(tenant, rules_dir) == 0
+
+    assert set(tenant.rules) == {"a"}
 
 
 def test_ci_and_local_give_the_same_result(tmp_path: Path) -> None:

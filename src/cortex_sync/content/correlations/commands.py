@@ -17,6 +17,7 @@ from typing import Any
 
 from cortex_sync.common.exceptions import ContentError
 from cortex_sync.content.correlations.files import (
+    DELETED,
     GLOBAL_RULE_ID,
     NAME,
     RULE_SUFFIX,
@@ -228,14 +229,16 @@ def _update(directory: Path, remote: list[Rule], local: Mapping[str, LocalRule],
     """Make the files match the tenant: create files for new rules, rewrite changed ones, rename the files of renamed
     rules and remove the files of rules deleted in the tenant.
 
-    Deleted in the tenant: in the versions file (pulled before) but no longer in the tenant. Files of rules never
-    pulled (new local rules, not in the versions file) are kept, and their names are not given to tenant rules.
+    Deleted in the tenant: with a hash in the versions file (synced before) but no longer in the tenant. Files of rules
+    never synced (new local rules, not in the versions file) and restored files (marked ``deleted`` in it) are kept,
+    and their names are not given to tenant rules.
     Every file is written before any is removed, so a failure part way leaves duplicate IDs (which stop the next
     command) rather than a missing rule (which push would delete from the tenant).
     """
     in_tenant = {str(rule[GLOBAL_RULE_ID]) for rule in remote}
-    deleted = sorted(rule_id for rule_id in versions.keys() & local.keys() if rule_id not in in_tenant)
-    never_pulled = [rule for rule_id, rule in local.items() if rule_id not in in_tenant and rule_id not in versions]
+    managed = {rule_id for rule_id, digest in versions.items() if digest != DELETED}
+    deleted = sorted(rule_id for rule_id in managed & local.keys() if rule_id not in in_tenant)
+    never_pulled = [rule for rule_id, rule in local.items() if rule_id not in in_tenant and rule_id not in managed]
     names = rule_file_names(
         remote,
         current={rule_id: rule.path.name for rule_id, rule in local.items() if rule_id in in_tenant},
@@ -302,13 +305,12 @@ def dump_correlations(directory: Path, writes: list[tuple[Path, Rule]]) -> None:
 
 
 def _write_pulled_versions(directory: Path, remote: list[Rule], versions: Mapping[str, str]) -> None:
-    """Record the tenant's rules. IDs already in the versions file but no longer in the tenant stay (with their old
-    hash) until the next ``pull --init``: their files are gone, so ``status`` lists them as deleted and a push to
-    another tenant (dev to prod) deletes them there too."""
+    """Record the tenant's rules. IDs already in the versions file but no longer in the tenant are marked ``deleted``
+    until the next ``pull --init``, so a push to another tenant (dev to prod) deletes them there too."""
     hashes = {str(rule[GLOBAL_RULE_ID]): rule_hash(rule) for rule in remote}
-    kept = {rule_id: digest for rule_id, digest in versions.items() if rule_id not in hashes}
-    if write_version_hashes(directory, kept | hashes):
-        logger.debug("Updated the versions file: %d tenant rules, %d deleted in the tenant", len(hashes), len(kept))
+    gone = dict.fromkeys((rule_id for rule_id in versions if rule_id not in hashes), DELETED)
+    if write_version_hashes(directory, gone | hashes):
+        logger.debug("Updated the versions file: %d tenant rules, %d deleted in the tenant", len(hashes), len(gone))
 
 
 def new(directory: Path, name: str) -> None:
@@ -350,7 +352,7 @@ def new(directory: Path, name: str) -> None:
 
 
 def status(directory: Path, *, detailed: bool = False) -> None:
-    """Print how many local rules in ``directory`` were added, modified and deleted since the last pull.
+    """Print how many local rules in ``directory`` were added, modified and deleted since the last pull or push.
 
     Compares the rule files with the versions file. ``detailed`` also lists each changed ``global_rule_id``.
     Needs no tenant: no instance, URL, key or API call.
@@ -366,9 +368,10 @@ def status(directory: Path, *, detailed: bool = False) -> None:
     print(f"Added: {counts['added']}, Modified: {counts['modified']}, Deleted: {counts['deleted']}")
 
 
-def push(config: AppConfig, *, fail_fast: bool = False) -> int:
-    """Update the tenant from the local rule files. Return the exit code: 0 all pushed, 1 some rules failed.
+def push(config: AppConfig, *, fail_fast: bool = False, allow_delete_all: bool = False) -> int:
+    """Update the tenant from the local rule files and record the result in the versions file.
 
+    Return the exit code: 0 all pushed, 1 some rules failed or the versions file could not be written.
     Raises PushAbortedError (exit code 2) when it stops before writing anything.
     """
     logger.info("Attempting to push local correlations to XSIAM")
@@ -379,6 +382,7 @@ def push(config: AppConfig, *, fail_fast: bool = False) -> int:
         batch_size=config.sync.batch_size,
         max_workers=config.sync.max_workers,
         fail_fast=fail_fast,
+        allow_delete_all=allow_delete_all,
     )
 
 

@@ -319,7 +319,7 @@ _CONFIG_COMMANDS = tuple(command for command in _ALL_COMMANDS if not command.sta
     [
         (["--help"], "Usage: cortex-sync <group> <command> [flags]"),
         (["correlations", "--help"], "Usage: cortex-sync correlations <command> [flags]"),
-        (["correlations", "push", "--help"], "Usage: cortex-sync correlations push [--fail-fast] [-c PATH] [-i NAME]"),
+        (["correlations", "push", "--help"], "Usage: cortex-sync correlations push [--fail-fast] [--allow-delete-all]"),
         (["config", "check", "-h"], "Usage: cortex-sync config check [-c PATH] [-i NAME]"),
     ],
     ids=["root", "group", "command", "short"],

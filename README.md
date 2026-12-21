@@ -68,8 +68,8 @@ cortex-sync correlations pull --init       # every tenant rule into ./correlatio
 git add .gitignore correlations && git commit -m "Correlation rules from the tenant"
 ```
 
-Commit `correlations/` as a whole, including the hidden `.correlations-versions` file. Never commit
-`cortex-sync.ini`, the credentials file or `.env`.
+Commit `correlations/` as a whole, including the hidden `.correlations-versions` file; `pull` and `push` update it,
+so commit it again after either. Never commit `cortex-sync.ini`, the credentials file or `.env`.
 
 **3. Change rules on a branch and open a merge request.** Pushing to the tenant is CI's job, after the merge.
 

@@ -20,6 +20,7 @@ from cortex_sync.common.exceptions import ApiError, ContentError
 from cortex_sync.content.correlations import commands
 from cortex_sync.content.correlations.commands import get_correlations
 from cortex_sync.content.correlations.files import (
+    DELETED,
     VERSIONS_FILE,
     load_local_rules,
     load_versions,
@@ -468,8 +469,44 @@ def test_update_removes_files_of_rules_deleted_in_the_tenant(tmp_path: Path) -> 
     get_correlations(FakeTenant([_rule("keep")]), directory, init=False)
 
     assert _yaml_names(directory) == ["new-local.yaml", "rule_keep.yaml"]  # a rule never pulled is not touched
-    # The deleted ID stays in the versions file, so status shows it deleted and a push to another tenant deletes it.
-    assert load_versions(directory) == {"keep": rule_hash(_rule("keep")), "gone": rule_hash(_rule("gone"))}
+    # The deleted ID is marked deleted, so status is clean and a push to another tenant deletes it there too.
+    assert load_versions(directory) == {"keep": rule_hash(_rule("keep")), "gone": DELETED}
+
+
+def test_update_after_a_delete_in_the_tenant_leaves_status_clean(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("keep"), _rule("gone")]), directory, init=True)
+    get_correlations(FakeTenant([_rule("keep")]), directory, init=False)
+    capsys.readouterr()
+
+    commands.status(directory)
+
+    assert capsys.readouterr().out == "Added: 0, Modified: 0, Deleted: 0\n"
+
+
+def test_update_keeps_a_restored_file_of_a_deleted_rule(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("keep"), _rule("gone")]), directory, init=True)
+    get_correlations(FakeTenant([_rule("keep")]), directory, init=False)  # gone: deleted
+    (directory / "rule_gone.yaml").write_text(to_yaml(_rule("gone")), encoding="utf-8")  # restored locally
+
+    get_correlations(FakeTenant([_rule("keep")]), directory, init=False)
+
+    assert _yaml_names(directory) == ["rule_gone.yaml", "rule_keep.yaml"]  # push will re-create it
+    assert load_versions(directory)["gone"] == DELETED
+
+
+def test_update_clears_the_mark_when_the_rule_is_back_in_the_tenant(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("keep"), _rule("back")]), directory, init=True)
+    get_correlations(FakeTenant([_rule("keep")]), directory, init=False)
+
+    get_correlations(FakeTenant([_rule("keep"), _rule("back")]), directory, init=False)
+
+    assert _yaml_names(directory) == ["rule_back.yaml", "rule_keep.yaml"]
+    assert load_versions(directory)["back"] == rule_hash(_rule("back"))
 
 
 def test_update_recreates_a_file_deleted_locally(tmp_path: Path) -> None:

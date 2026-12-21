@@ -5,16 +5,22 @@
 
 1. Before any write: load the rule files and the versions file, and read every tenant rule.
 2. Plan by ``global_rule_id`` (local wins): a rule file not in the tenant is created, one that differs is updated,
-   an identical one is skipped. An ID in the versions file with no rule file (deleted in Git since the last pull)
-   is deleted from the tenant. Tenant rules in neither (created in the UI and never pulled) are left alone.
-3. Validate: every rule to create or update is checked with ``correlations/verify``. One invalid rule stops the push.
+   an identical one is skipped. An ID in the versions file with no rule file (deleted in Git, whether it still has a
+   hash or is already marked ``deleted``) is deleted from the tenant when the tenant has it. Tenant rules in neither
+   (created in the UI and never pulled) are left alone.
+3. Check: when no rule file is left for any rule the versions file manages (an emptied folder, files renamed to
+   ``.yml``), stop unless ``allow_delete_all``. Every rule to create or update is checked with
+   ``correlations/verify``; one invalid rule stops the push.
    Any problem in steps 1-3 raises ``PushAbortedError`` (exit code 2): nothing was sent.
 4. Send creates/updates, then deletes, in batches of ``batch_size``, ``max_workers`` batches at a time. A failure
    fails only its rule (or its whole batch when the call fails) and the push goes on; with ``fail_fast`` no new batch
    starts and the rest are skipped. Nothing is rolled back: fix and rerun, a rerun only sends what still differs.
-5. Print a per-rule report and a summary. Return 0 when every rule was pushed, else 1.
+5. Print a per-rule report and a summary.
+6. Record the result in the versions file: the hash of each rule file now in the tenant (created, updated or already
+   identical) and ``deleted`` for each rule deleted (or already gone from the tenant). Failed and skipped rules keep
+   their line, so a rerun sends them again. The rule files are never changed.
 
-Push never changes local files, including the versions file: only ``pull`` writes it.
+Return 0 when every rule was pushed and the versions file was written, else 1.
 """
 
 import logging
@@ -29,13 +35,18 @@ from typing import Any, Protocol
 
 from cortex_sync.common.exceptions import ContentError, CortexSyncError, PushAbortedError
 from cortex_sync.content.correlations.files import (
+    DELETED,
     GLOBAL_RULE_ID,
+    VERSIONS_FILE,
     LocalRule,
     check_case_collisions,
     load_local_rules,
     load_versions,
     normalize,
+    rule_hash,
     same_rule,
+    shown_path,
+    write_version_hashes,
 )
 from cortex_sync.content.correlations.remote import CorrelationsReader, get_remote_correlations
 from cortex_sync.core.cortex_api.client import INVALID, VERIFY_MAX_RULES, VerifyResult
@@ -75,8 +86,13 @@ def update_remote_correlations(
     batch_size: int = 10,
     max_workers: int = 1,
     fail_fast: bool = False,
+    allow_delete_all: bool = False,
 ) -> int:
-    """Push the rule files in ``directory`` to the tenant. Return the exit code (0 or 1)."""
+    """Push the rule files in ``directory`` to the tenant and record the result in the versions file.
+
+    Return the exit code (0 or 1). ``allow_delete_all`` lets the push go on when no rule file is left for any rule the
+    versions file manages.
+    """
     logger.info("Loading local files from %s", directory)
     try:
         local = load_local_rules(directory)
@@ -90,6 +106,8 @@ def update_remote_correlations(
             logger.info("No correlation updates are required")
         inserts = [item for item in items if item.action != DELETE]
         deletes = [item for item in items if item.action == DELETE]
+        if not allow_delete_all:
+            _check_not_deleting_all(local, versions, deletes)
         _validate(client, inserts, max_workers)
     except CortexSyncError as exc:
         raise PushAbortedError(f"push stopped before writing anything to the tenant: {exc}") from exc
@@ -101,7 +119,8 @@ def update_remote_correlations(
             list(pool.map(partial(_send, client, send, fail_fast, stop), batches))
     _print_report(items)
     log_summary(items, len(unchanged))
-    return 0 if all(item.status == OK for item in items) else 1
+    recorded = _record_versions(directory, local, versions, items)
+    return 0 if recorded and all(item.status == OK for item in items) else 1
 
 
 def _plan(
@@ -124,6 +143,56 @@ def _plan(
         logger.info("Correlation %s was deleted locally. Deleting rule", rule_id)
         items.append(PushItem(rule_id, DELETE, remote[rule_id]))
     return items, unchanged
+
+
+def _check_not_deleting_all(
+    local: Mapping[str, LocalRule], versions: Mapping[str, str], deletes: list[PushItem]
+) -> None:
+    """Raise ContentError when no rule file is left for any rule the versions file manages (has a hash for) and the
+    push would delete some of them.
+
+    That is what an emptied folder, a checkout without the rule files or files renamed to ``.yml`` look like, and a
+    push would delete every one of those rules from the tenant.
+    """
+    managed = {rule_id for rule_id, digest in versions.items() if digest != DELETED}
+    if managed.isdisjoint(local) and any(item.global_rule_id in managed for item in deletes):
+        count = "the only rule" if len(managed) == 1 else f"all {len(managed)} rules"
+        raise ContentError(
+            f"no rule file is left for {count} in {VERSIONS_FILE}, so push would delete them all from the tenant. "
+            "Check the rules folder (rule files end in .yaml); to delete them, run push again with --allow-delete-all"
+        )
+
+
+def _record_versions(
+    directory: Path, local: Mapping[str, LocalRule], versions: Mapping[str, str], items: list[PushItem]
+) -> bool:
+    """Write the versions file after the push. Return False (and log an error) when it cannot be written.
+
+    A rule file now matching the tenant (created, updated, or identical) gets its hash; a rule deleted from the tenant,
+    or with no file and already gone from it, gets ``deleted``. Failed and skipped rules keep their line. The file is
+    not touched when nothing changed.
+    """
+    sent = {item.global_rule_id: item for item in items}
+    recorded = dict(versions)
+    for rule_id, rule in local.items():
+        item = sent.get(rule_id)
+        if item is None or item.status == OK:
+            recorded[rule_id] = rule_hash(rule.content)
+    for rule_id in versions.keys() - local.keys():
+        item = sent.get(rule_id)
+        if item is None or item.status == OK:  # deleted now, or not in the tenant any more
+            recorded[rule_id] = DELETED
+    if recorded == versions:
+        return True
+    path = directory / VERSIONS_FILE
+    try:
+        write_version_hashes(directory, recorded)
+    except OSError as exc:
+        logger.error("The tenant was updated but %s could not be written: %s", shown_path(path), exc)
+        logger.error("Run push again to write it; it sends nothing that is already in the tenant")
+        return False
+    logger.info("Updated %s; commit it with the rule files", shown_path(path))
+    return True
 
 
 def _validate(client: CorrelationsWriter, items: list[PushItem], max_workers: int) -> None:

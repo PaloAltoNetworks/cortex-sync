@@ -96,8 +96,8 @@ _COMMANDS: dict[tuple[str, str], _CommandHelp] = {
     ),
     ("correlations", "status"): _CommandHelp(
         usage="[--detailed]",
-        summary="Show local changes since the last pull",
-        description="Compare the rule files with the last pull (.correlations-versions) and\n"
+        summary="Show local changes since the last pull or push",
+        description="Compare the rule files with the last pull or push (.correlations-versions) and\n"
         "count the rules added, modified and deleted. Needs no tenant settings, makes\n"
         "no API call and changes nothing.",
         examples=(
@@ -106,17 +106,18 @@ _COMMANDS: dict[tuple[str, str], _CommandHelp] = {
         ),
     ),
     ("correlations", "push"): _CommandHelp(
-        usage="[--fail-fast]",
+        usage="[--fail-fast] [--allow-delete-all]",
         summary="Upload local changes to the tenant",
         description="Create, update and delete tenant rules so the tenant matches the local\n"
-        "files (local wins). Everything is checked before the first write.",
+        "files (local wins). Everything is checked before the first write. Then\n"
+        "records the result in .correlations-versions: commit it with the rule files.",
         examples=(
             ("See what will change", f"{_PROG} correlations status --detailed"),
             ("Upload the changes", f"{_PROG} correlations push"),
         ),
         exit_codes=(
             ("0", "Every rule pushed, or nothing to do"),
-            ("1", "Some rules failed or were skipped; fix the cause and run push again"),
+            ("1", "Some rules failed, or the versions file was not written; run push again"),
             ("2", "Stopped before writing anything"),
         ),
     ),
@@ -360,7 +361,7 @@ def _correlations_status(_parser: argparse.ArgumentParser, args: argparse.Namesp
 
 
 def _correlations_push(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> int | None:
-    return correlations.push(_load(args), fail_fast=args.fail_fast)
+    return correlations.push(_load(args), fail_fast=args.fail_fast, allow_delete_all=args.allow_delete_all)
 
 
 def _correlations_verify(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
@@ -478,6 +479,11 @@ def _push_flags(parser: argparse.ArgumentParser) -> None:
     flags = parser.add_argument_group("Flags")
     flags.add_argument(
         "--fail-fast", action="store_true", help="Stop after the first failed rule (nothing is rolled back)"
+    )
+    flags.add_argument(
+        "--allow-delete-all",
+        action="store_true",
+        help="Go on when no rule file is left for any managed rule (deletes them all)",
     )
 
 
