@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>cortex-sync: why the versions file</title>
+<title>cortex-sync: why the versions files</title>
 <style>
   :root {
     --fg: #1d2330; --muted: #667085; --line: #dde3ec; --panel: #f6f8fb; --accent: #0b63ce;
@@ -116,18 +116,19 @@
 </head>
 <body>
 <main>
-  <h1>Why cortex-sync has a versions file</h1>
+  <h1>Why cortex-sync has a versions file per tenant</h1>
   <p class="lead">
     Without it, cortex-sync only knows whether a rule is in Git and whether it is in the tenant. A rule missing on one
     side could be <b>new</b> or <b>deleted</b>, so it has to guess, and either guess breaks something.
-    <code>.correlations-versions</code> remembers which rules Git manages, so there is nothing to guess.
+    <code>.correlations-versions.&lt;instance&gt;</code> remembers every rule pulled from or pushed to that tenant, so
+    there is nothing to guess. <code>pull</code> and <code>push</code> write it, and <code>push</code> deletes only rules it lists.
   </p>
 
   <div class="picker" id="picker"></div>
 
   <section class="flow no">
     <div class="flow-head">
-      <span>&#10007; Without the versions file</span>
+      <span>&#10007; Without versions files</span>
       <div class="controls">
         <div class="dots" id="dots-no"></div>
         <button id="back-no">&larr;</button>
@@ -141,7 +142,7 @@
 
   <section class="flow yes">
     <div class="flow-head">
-      <span>&#10003; With the versions file</span>
+      <span>&#10003; With versions files</span>
       <div class="controls">
         <div class="dots" id="dots-yes"></div>
         <button id="back-yes">&larr;</button>
@@ -172,6 +173,7 @@ const hash = (id, v) => {
   h = Math.imul(h ^ (h >>> 15), 2246822507) >>> 0; h = Math.imul(h ^ (h >>> 13), 3266489909) >>> 0;
   return ((h ^ (h >>> 16)) >>> 0).toString(16).padStart(8, '0').slice(0, 6) + '…';
 };
+// ver: { dev, prod } holds one versions file per tenant.
 // V('okta_mfa', 'old_rule-') -> versions file lines: a hash per rule, "deleted" when the id ends with "-"
 const V = (...ids) => Object.fromEntries(ids.map(s => {
   if (s.endsWith('-')) return [s.slice(0, -1), 'deleted'];
@@ -187,93 +189,108 @@ const SCENARIOS = [
   {
     title: 'Delete a rule',
     steps: [
-      { text: 'Git and both tenants are in sync.',
-        git: R(...ALL), dev: R(...ALL), prod: R(...ALL), yes: { ver: V(...ALL) } },
+      { text: 'Git and both tenants are in sync, and both were pulled.',
+        git: R(...ALL), dev: R(...ALL), prod: R(...ALL), yes: { ver: { dev: V(...ALL), prod: V(...ALL) } } },
       { text: 'You delete <code>old_rule.yaml</code> in Git and merge.', act: { side: 'git', label: 'delete old_rule.yaml' },
-        git: R(...TWO), dev: R(...ALL), prod: R(...ALL), yes: { ver: V(...ALL) } },
+        git: R(...TWO), dev: R(...ALL), prod: R(...ALL), yes: { ver: { dev: V(...ALL), prod: V(...ALL) } } },
       { text: 'CI pushes to dev.', cmd: { run: 'correlations push -i dev', dir: 'push', target: 'dev' },
         git: R(...TWO), prod: R(...ALL),
         no: { dev: R(...ALL), result: 'fail', stuck: { dev: ['old_rule'] },
               note: 'Push sees <code>old_rule</code> in the tenant but not in Git. It could be a rule just created in the UI, so to be safe push keeps it. <b>The delete never happens.</b>' },
-        yes: { dev: R(...TWO), ver: V(...TWO, 'old_rule-'), result: 'ok',
-               note: '<code>old_rule</code> is in the versions file and has no file, so push deletes it and marks it <code>deleted</code>.' } },
+        yes: { dev: R(...TWO), ver: { dev: V(...TWO, 'old_rule-'), prod: V(...ALL) }, result: 'ok',
+               note: '<code>old_rule</code> was pulled from dev and has no file now, so push deletes it and marks it <code>deleted</code> for dev.' } },
       { text: 'Later, CI pushes to prod.', cmd: { run: 'correlations push -i prod', dir: 'push', target: 'prod' },
         git: R(...TWO),
         no: { dev: R(...ALL), prod: R(...ALL), result: 'fail', stuck: { dev: ['old_rule'], prod: ['old_rule'] },
               note: '<b>Both tenants still have the rule</b> that Git deleted.' },
-        yes: { dev: R(...TWO), prod: R(...TWO), ver: V(...TWO, 'old_rule-'), result: 'ok',
-               note: 'The <code>deleted</code> mark is still there, so prod deletes it too.' } },
+        yes: { dev: R(...TWO), prod: R(...TWO), ver: { dev: V(...TWO, 'old_rule-'), prod: V(...TWO, 'old_rule-') }, result: 'ok',
+               note: 'Prod\'s own versions file lists <code>old_rule</code> too, so prod deletes it.' } },
+    ],
+  },
+  {
+    title: 'Never handled in prod',
+    steps: [
+      { text: '<code>old_rule</code> was pulled from dev. Prod has it too, but Git never pulled it from prod or pushed it there.',
+        git: R(...ALL), dev: R(...ALL), prod: R(...ALL), yes: { ver: { dev: V(...ALL), prod: V(...TWO) } } },
+      { text: 'You delete <code>old_rule.yaml</code> in Git and merge.', act: { side: 'git', label: 'delete old_rule.yaml' },
+        git: R(...TWO), dev: R(...ALL), prod: R(...ALL), yes: { ver: { dev: V(...ALL), prod: V(...TWO) } } },
+      { text: 'CI pushes to prod.', cmd: { run: 'correlations push -i prod', dir: 'push', target: 'prod' },
+        git: R(...TWO), dev: R(...ALL),
+        no: { prod: R(...TWO), result: 'fail',
+              note: 'If push deletes tenant rules that are not in Git (so deletes work), <b>it deletes a prod rule Git never handled in prod.</b>' },
+        yes: { prod: R(...ALL), ver: { dev: V(...ALL), prod: V(...TWO) }, result: 'ok', safe: ['old_rule'],
+               note: 'Only dev\'s versions file lists <code>old_rule</code>. For prod it is drift, so push leaves it alone.' } },
     ],
   },
   {
     title: 'Rule created in the UI',
     steps: [
-      { text: 'Git and the dev tenant are in sync.', git: R(...TWO), dev: R(...TWO), yes: { ver: V(...TWO) } },
+      { text: 'Git and the dev tenant are in sync.', git: R(...TWO), dev: R(...TWO), yes: { ver: { dev: V(...TWO) } } },
       { text: 'An analyst creates <code>ui_rule</code> in the XSIAM console.', act: { side: 'dev', label: 'created in the console' },
-        git: R(...TWO), dev: R(...TWO, 'ui_rule'), yes: { ver: V(...TWO) } },
+        git: R(...TWO), dev: R(...TWO, 'ui_rule'), yes: { ver: { dev: V(...TWO) } } },
       { text: 'Someone merges an unrelated change, and CI pushes to dev.',
         cmd: { run: 'correlations push -i dev', dir: 'push', target: 'dev' }, git: R(...TWO),
         no: { dev: R(...TWO), result: 'fail',
               note: 'If push deletes tenant rules that are not in Git (so deletes work), <b>the analyst\'s rule is deleted.</b>' },
-        yes: { dev: R(...TWO, 'ui_rule'), ver: V(...TWO), result: 'ok', safe: ['ui_rule'],
-               note: '<code>ui_rule</code> is not in the versions file, so Git doesn\'t manage it yet. Push leaves it alone.' } },
+        yes: { dev: R(...TWO, 'ui_rule'), ver: { dev: V(...TWO) }, result: 'ok', safe: ['ui_rule'],
+               note: '<code>ui_rule</code> is not in the versions file: it is drift, so push leaves it alone.' } },
       { text: 'You pull to bring the tenant\'s rules into Git.',
         cmd: { run: 'correlations pull --update -i dev', dir: 'pull', target: 'dev' },
         no: { git: R(...TWO), dev: R(...TWO), result: 'fail', note: 'Nothing to pull: the rule is already gone.' },
-        yes: { git: R(...TWO, 'ui_rule'), dev: R(...TWO, 'ui_rule'), ver: V(...TWO, 'ui_rule'), result: 'ok',
+        yes: { git: R(...TWO, 'ui_rule'), dev: R(...TWO, 'ui_rule'), ver: { dev: V(...TWO, 'ui_rule') }, result: 'ok',
                note: 'The rule is now in Git, and Git manages it from here on.' } },
     ],
   },
   {
     title: 'Rule deleted in the UI',
     steps: [
-      { text: 'Git and both tenants are in sync.',
-        git: R(...ALL), dev: R(...ALL), prod: R(...ALL), yes: { ver: V(...ALL) } },
+      { text: 'Git and both tenants are in sync, and both were pulled.',
+        git: R(...ALL), dev: R(...ALL), prod: R(...ALL), yes: { ver: { dev: V(...ALL), prod: V(...ALL) } } },
       { text: 'Someone deletes <code>old_rule</code> in the dev console.', act: { side: 'dev', label: 'deleted in the console' },
-        git: R(...ALL), dev: R(...TWO), prod: R(...ALL), yes: { ver: V(...ALL) } },
+        git: R(...ALL), dev: R(...TWO), prod: R(...ALL), yes: { ver: { dev: V(...ALL), prod: V(...ALL) } } },
       { text: 'You pull from dev and merge.', cmd: { run: 'correlations pull --update -i dev', dir: 'pull', target: 'dev' },
         dev: R(...TWO), prod: R(...ALL),
         no: { git: R(...ALL), result: 'fail', stuck: { git: ['old_rule'] },
               note: '<code>old_rule.yaml</code> could be a new rule nobody pushed yet, so pull keeps the file.' },
-        yes: { git: R(...TWO), ver: V(...TWO, 'old_rule-'), result: 'ok',
-               note: '<code>old_rule</code> was managed and is gone from the tenant, so pull removes its file and marks it <code>deleted</code>.' } },
+        yes: { git: R(...TWO), ver: { dev: V(...TWO, 'old_rule-'), prod: V(...ALL) }, result: 'ok',
+               note: '<code>old_rule</code> was pulled from dev before and is gone now, so pull removes its file and marks it <code>deleted</code> for dev.' } },
       { text: 'CI pushes to dev.', cmd: { run: 'correlations push -i dev', dir: 'push', target: 'dev' }, prod: R(...ALL),
         no: { git: R(...ALL), dev: R(...ALL), result: 'fail',
               note: 'The file is still in Git, so push <b>creates the deleted rule again</b>.' },
-        yes: { git: R(...TWO), dev: R(...TWO), ver: V(...TWO, 'old_rule-'), result: 'ok',
+        yes: { git: R(...TWO), dev: R(...TWO), ver: { dev: V(...TWO, 'old_rule-'), prod: V(...ALL) }, result: 'ok',
                note: 'Nothing to do: dev already matches Git.' } },
       { text: 'CI pushes to prod.', cmd: { run: 'correlations push -i prod', dir: 'push', target: 'prod' },
         no: { git: R(...ALL), dev: R(...ALL), prod: R(...ALL), result: 'fail', stuck: { prod: ['old_rule'] },
               note: 'The rule is back in dev and still in prod.' },
-        yes: { git: R(...TWO), dev: R(...TWO), prod: R(...TWO), ver: V(...TWO, 'old_rule-'), result: 'ok',
-               note: 'Prod deletes it too. Both tenants match.' } },
+        yes: { git: R(...TWO), dev: R(...TWO), prod: R(...TWO), ver: { dev: V(...TWO, 'old_rule-'), prod: V(...TWO, 'old_rule-') }, result: 'ok',
+               note: 'It was pulled from prod too and has no file now, so prod deletes it. Both tenants match.' } },
     ],
   },
   {
     title: 'See what changed',
     steps: [
-      { text: 'Git and the dev tenant are in sync.', git: R(...TWO), dev: R(...TWO), yes: { ver: V(...TWO) } },
+      { text: 'Git and the dev tenant are in sync.', git: R(...TWO), dev: R(...TWO), yes: { ver: { dev: V(...TWO) } } },
       { text: 'You edit <code>aws_root.yaml</code> and add <code>new_rule.yaml</code>.', act: { side: 'git', label: 'edit + add' },
-        git: R('okta_mfa', 'aws_root@2', 'new_rule'), dev: R(...TWO), yes: { ver: V(...TWO) } },
+        git: R('okta_mfa', 'aws_root@2', 'new_rule'), dev: R(...TWO), yes: { ver: { dev: V(...TWO) } } },
       { text: 'Before you commit, you check what changed.', cmd: { run: 'correlations status --detailed', dir: 'local' },
         git: R('okta_mfa', 'aws_root@2', 'new_rule'), dev: R(...TWO),
         no: { result: 'fail', out: ['aws_root  added', 'new_rule  added', 'okta_mfa  added', 'Added: 3, Modified: 0, Deleted: 0'],
               note: 'Nothing to compare with, so every rule looks new. Seeing the real changes needs the tenant and an API key.' },
-        yes: { ver: V(...TWO), result: 'ok', out: ['aws_root  modified', 'new_rule  added', 'Added: 1, Modified: 1, Deleted: 0'],
+        yes: { ver: { dev: V(...TWO) }, result: 'ok', out: ['aws_root  modified', 'new_rule  added', 'Added: 1, Modified: 1, Deleted: 0'],
                note: 'Exactly what you changed, compared with the versions file. No tenant or API key needed.' } },
     ],
   },
   {
     title: 'Folder emptied by mistake',
     steps: [
-      { text: 'Git and the dev tenant are in sync.', git: R(...ALL), dev: R(...ALL), yes: { ver: V(...ALL) } },
+      { text: 'Git and the dev tenant are in sync.', git: R(...ALL), dev: R(...ALL), yes: { ver: { dev: V(...ALL) } } },
       { text: 'A bad checkout leaves no rule files (or they were renamed to <code>.yml</code>).',
-        act: { side: 'git', label: 'files missing' }, git: R(), dev: R(...ALL), yes: { ver: V(...ALL) } },
+        act: { side: 'git', label: 'files missing' }, git: R(), dev: R(...ALL), yes: { ver: { dev: V(...ALL) } } },
       { text: 'CI pushes to dev.', cmd: { run: 'correlations push -i dev', dir: 'push', target: 'dev' }, git: R(),
         no: { dev: R(), result: 'fail', out: ['Correlations deleted: 3'],
               note: 'If push deletes tenant rules that are not in Git (so deletes work), <b>every rule is deleted from the tenant.</b>' },
-        yes: { dev: R(...ALL), ver: V(...ALL), result: 'stop', safe: ALL, err: true,
-               out: ['Error: no rule file is left for all 3 rules in .correlations-versions,', 'so push would delete them all from the tenant.'],
+        yes: { dev: R(...ALL), ver: { dev: V(...ALL) }, result: 'stop', safe: ALL, err: true,
+               out: ['Error: no rule file is left for all 3 rules in .correlations-versions.dev,', 'so push would delete them all from the tenant.'],
                note: 'Every managed rule lost its file, so push <b>stops before changing anything</b>.' } },
     ],
   },
@@ -327,11 +344,14 @@ function renderPanel(side, st, prev, tenants) {
   let left = `<div class="box ${st.act?.side === 'git' ? 'acted' : ''}"><h3>Git: rule files</h3>
     <div class="chips">${rulesHtml(now.git, before.git, { suffix: '.yaml', words: gitWords, stuck: p.stuck?.git })}</div></div>`;
   if (side === 'yes') {
-    const hot = JSON.stringify(now.ver) !== JSON.stringify(before.ver) || st.cmd?.dir === 'local';
-    left += `<div class="box versions ${hot ? 'hot' : ''}"><h3>Git: .correlations-versions</h3>
-      <div class="vlines">${versionsHtml(now.ver || {}, before.ver || {})}</div></div>`;
+    left += tenants.map(t => {
+      const lines = now.ver?.[t] || {}, old = before.ver?.[t] || {};
+      const hot = JSON.stringify(lines) !== JSON.stringify(old) || st.cmd?.dir === 'local';
+      return `<div class="box versions ${hot ? 'hot' : ''}"><h3>Git: .correlations-versions.${t}</h3>
+        <div class="vlines">${versionsHtml(lines, old)}</div></div>`;
+    }).join('');
   } else {
-    left += '<div class="box missing">no versions file</div>';
+    left += '<div class="box missing">no versions files</div>';
   }
 
   let mid;

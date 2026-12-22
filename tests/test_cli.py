@@ -11,7 +11,14 @@ import pytest
 
 from cortex_sync.__main__ import main
 from cortex_sync.content.correlations import commands as correlations
-from cortex_sync.content.correlations.files import is_valid_global_rule_id, parse_rule_text, to_yaml
+from cortex_sync.content.correlations.files import (
+    is_valid_global_rule_id,
+    parse_rule_text,
+    rule_hash,
+    to_yaml,
+    versions_path,
+    write_versions,
+)
 from cortex_sync.core.config import AppConfig, load_config
 
 type Runner = Callable[[list[str]], tuple[int, str]]
@@ -113,26 +120,40 @@ def test_status_needs_no_tenant(tmp_path: Path, run: Runner, monkeypatch: pytest
     assert "Added: 1, Modified: 0, Deleted: 0" in output
 
 
-def test_status_with_several_instances_needs_no_choice(
-    tmp_path: Path, run: Runner, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_status_compares_with_the_chosen_instance(tmp_path: Path, run: Runner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """status needs no key; with several instances it needs -i, as each has its own versions file."""
     monkeypatch.delenv("CORTEX_SYNC_API_KEY_ID")
     monkeypatch.delenv("CORTEX_SYNC_API_KEY")
-    config = _write_config(tmp_path, "dev", "prod")  # [content] correlations_dir = ./content/correlations
-    (tmp_path / "content" / "correlations").mkdir(parents=True)
-    (tmp_path / "content" / "correlations" / "b.yaml").write_text("global_rule_id: b\nname: B\n", encoding="utf-8")
+    _write_config(tmp_path, "dev", "prod")  # [content] correlations_dir = ./content/correlations
+    folder = tmp_path / "content" / "correlations"
+    folder.mkdir(parents=True)
+    rule = {"global_rule_id": "b", "name": "B"}
+    (folder / "b.yaml").write_text(to_yaml(rule), encoding="utf-8")
+    write_versions(versions_path(folder, "dev"), {"b": rule_hash(rule)})
 
-    for args in (["correlations", "status"], ["-c", str(config), "correlations", "status"]):
-        code, output = run(args)
-        assert code == 0, output
-        assert "Added: 1, Modified: 0, Deleted: 0" in output
+    code, output = run(["correlations", "status", "-i", "dev"])
+    assert code == 0, output
+    assert "Added: 0, Modified: 0, Deleted: 0" in output
+
+    code, output = run(["-i", "prod", "correlations", "status"])
+    assert code == 0, output
+    assert ".correlations-versions.prod not found; every rule counts as added" in output
+    assert "Added: 1, Modified: 0, Deleted: 0" in output
+
+    code, output = run(["correlations", "status"])
+    assert code == 1
+    assert "choose one with --instance" in output
 
 
-def test_status_takes_no_instance(run: Runner) -> None:
-    code, output = run(["correlations", "status", "-i", "prod"])
+def test_instances_differing_only_in_case_are_an_error(tmp_path: Path, run: Runner, pushed: list[AppConfig]) -> None:
+    """They would share one versions file."""
+    _write_config(tmp_path, "prod", "Prod")
 
-    assert code == 2
-    assert "unrecognized arguments: -i prod" in output
+    code, output = run(["-i", "prod", "correlations", "push"])
+
+    assert code == 1
+    assert "differ only in case (Prod, prod)" in output
+    assert pushed == []
 
 
 def test_config_option_wins_over_environment(
@@ -331,7 +352,7 @@ def test_help_works_without_config_file(run: Runner, args: list[str], expected: 
     assert expected in output
 
 
-_LOCAL_COMMANDS = ("correlations status", "correlations new")  # no tenant: -c only, no -i
+_LOCAL_COMMANDS = ("correlations new",)  # no tenant: -c only, no -i
 
 
 @pytest.mark.parametrize("command", ["", *_CONFIG_COMMANDS], ids=["root", *_CONFIG_COMMANDS])

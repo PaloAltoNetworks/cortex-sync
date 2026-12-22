@@ -1,26 +1,42 @@
 # cortex-sync with a dev and a prod tenant on GitHub Actions. Copy to .github/workflows/cortex-sync.yml.
 #
-# Pull request: verify every rule with the dev tenant. Merge to main: verify with prod, show the changes, push to prod.
+# The dev tenant follows the dev branch, prod follows master (use your own branch names):
+#   pull request into dev      verify every rule with dev
+#   merge to dev               push to dev, commit dev's versions file to dev
+#   pull request into master   verify every rule with prod
+#   merge to master            push to prod, commit prod's versions file to master
 #
-# Settings > Environments: create "dev" and "production". In each one, add the same three secrets with that
-# tenant's values:
+# Settings > Environments: create "dev", "production" and "production-verify". In each one, add these secrets with
+# that tenant's values:
 #   XSIAM_URL          <XSIAM API URL>
 #   XSIAM_API_KEY_ID   the API key ID
 #   XSIAM_API_KEY      the API key
-# Give "production" a deployment branch rule that allows only main, so no other branch can use the prod key.
-# A job sees only the secrets of its own environment. -i only sets the name shown in the output.
-# The secrets are given to the cortex-sync step only, not to checkout, setup-python or pip install.
+# "production-verify" is prod for pull requests: give it another key, with the lowest role that can run verify.
+# Give "production" a deployment branch rule that allows only master, so no other branch can use the key that writes.
+#
+# In "dev" and "production", also add GIT_PUSH_TOKEN: a token of a machine user (contents: write) that may push to that
+# environment's branch. Use two users, and protect master so that the one in "dev" cannot push to it: pull request jobs
+# can read the secrets of "dev". The default token does not work here: checks do not run for its commits, so a pull
+# request from dev into master would wait for them forever.
+#
+# A job sees only the secrets of its own environment, and only the steps that need them get them. -i names the tenant
+# and chooses its versions file, correlations/.cortex-sync-internals/.correlations-versions.<name>.
 
 name: cortex-sync
 
 on:
   pull_request:
+    branches: [dev, master]
   push:
-    branches: [main]
+    branches: [dev, master]
+    paths: ["correlations/*.yaml"]  # not the versions files, so the commit of a deploy starts no other deploy
+
+permissions:
+  contents: read
 
 jobs:
-  verify:
-    if: github.event_name == 'pull_request'
+  verify-dev:
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev'
     runs-on: ubuntu-latest
     environment: dev
     steps:
@@ -37,13 +53,71 @@ jobs:
           CORTEX_SYNC_API_KEY: ${{ secrets.XSIAM_API_KEY }}
         run: cortex-sync -i dev correlations verify --all
 
-  deploy:
-    if: github.event_name == 'push'
+  verify-prod:
+    if: github.event_name == 'pull_request' && github.base_ref == 'master'
     runs-on: ubuntu-latest
-    environment: production
-    concurrency: cortex-sync-deploy  # one push at a time
+    environment: production-verify
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
+      - name: Verify rules with prod
+        env:
+          CORTEX_SYNC_XSIAM_URL: ${{ secrets.XSIAM_URL }}
+          CORTEX_SYNC_API_KEY_ID: ${{ secrets.XSIAM_API_KEY_ID }}
+          CORTEX_SYNC_API_KEY: ${{ secrets.XSIAM_API_KEY }}
+        run: cortex-sync -i prod correlations verify --all
+
+  deploy-dev:
+    if: github.event_name == 'push' && github.ref_name == 'dev'
+    runs-on: ubuntu-latest
+    environment: dev
+    concurrency: cortex-sync-dev  # one push to dev at a time
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev  # the latest dev, with the versions file of the previous deploy
+          persist-credentials: false  # the commit step has its own token
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
+      - name: Push rules to dev
+        env:
+          CORTEX_SYNC_XSIAM_URL: ${{ secrets.XSIAM_URL }}
+          CORTEX_SYNC_API_KEY_ID: ${{ secrets.XSIAM_API_KEY_ID }}
+          CORTEX_SYNC_API_KEY: ${{ secrets.XSIAM_API_KEY }}
+        run: |
+          cortex-sync -i dev correlations verify --all
+          cortex-sync -i dev correlations status --detailed
+          cortex-sync -i dev correlations push
+      - name: Commit the versions file
+        if: ${{ !cancelled() }}  # also after a partial failure: some rules were pushed
+        env:
+          GIT_PUSH_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
+        run: |
+          git add correlations
+          if ! git diff --cached --quiet; then
+            git config user.name "cortex-sync"
+            git config user.email "cortex-sync@example.com"
+            git commit -m "Record the push to dev"
+            git remote set-url origin "https://x-access-token:${GIT_PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            git pull --rebase origin dev
+            git push origin HEAD:dev
+          fi
+
+  deploy-prod:
+    if: github.event_name == 'push' && github.ref_name == 'master'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency: cortex-sync-prod  # one push to prod at a time
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master  # the latest master, with the versions file of the previous deploy
+          persist-credentials: false  # the commit step has its own token
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -57,3 +131,17 @@ jobs:
           cortex-sync -i prod correlations verify --all
           cortex-sync -i prod correlations status --detailed
           cortex-sync -i prod correlations push
+      - name: Commit the versions file
+        if: ${{ !cancelled() }}  # also after a partial failure: some rules were pushed
+        env:
+          GIT_PUSH_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
+        run: |
+          git add correlations
+          if ! git diff --cached --quiet; then
+            git config user.name "cortex-sync"
+            git config user.email "cortex-sync@example.com"
+            git commit -m "Record the push to prod"
+            git remote set-url origin "https://x-access-token:${GIT_PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            git pull --rebase origin master
+            git push origin HEAD:master
+          fi

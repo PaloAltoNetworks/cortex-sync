@@ -1,34 +1,97 @@
 # cortex-sync with a dev and a prod tenant on Bitbucket Pipelines. Copy to bitbucket-pipelines.yml.
 #
-# Pull request: verify every rule with the dev tenant. Merge to main: verify with prod, show the changes, push to prod.
+# The dev tenant follows the dev branch, prod follows master (use your own branch names):
+#   pull request into dev      verify every rule with dev
+#   merge to dev               push to dev, commit dev's versions file to dev
+#   pull request into master   verify every rule with prod
+#   merge to master            push to prod, commit prod's versions file to master
+# Bitbucket chooses the pull request pipeline by the source branch, so only pull requests from dev and hotfix/* are
+# verified with prod: name the branches you merge straight into master hotfix/<name>.
 #
-# Repository settings > Deployments: in the "Test" environment named dev and the "Production" environment named
-# production, add the same three variables with that tenant's values (mark the key ID and the key "Secured"):
+# Repository settings > Deployments: add the environments dev, production-verify and production. In each one, add
+# these variables with that tenant's values (mark the key ID and the key "Secured"):
 #   CORTEX_SYNC_XSIAM_URL    <XSIAM API URL>
 #   CORTEX_SYNC_API_KEY_ID   the API key ID
 #   CORTEX_SYNC_API_KEY      the API key
-# With Bitbucket Premium, limit "production" to the main branch so no other branch can use the prod key.
-# A step sees only the variables of its own deployment. -i only sets the name shown in the output.
+# "production-verify" is prod for pull requests: give it another key, with the lowest role that can run verify.
+# With Bitbucket Premium, limit "production" to master so no other branch can use the key that writes.
+#
+# If dev or master has branch restrictions, allow the pipeline to push to it: the deploy steps commit the versions
+# file. That commit may start the pipeline once more; it finds nothing to push, commits nothing and stops there.
+#
+# A step sees only the variables of its own deployment. -i names the tenant and chooses its versions file,
+# correlations/.cortex-sync-internals/.correlations-versions.<name>.
 
 image: python:3.12
 
 pipelines:
   pull-requests:
-    "**":
+    dev:
+      - step:
+          name: Verify rules with prod
+          deployment: production-verify
+          script:
+            # Installs the latest cortex-sync. To pin a version, add @<commit SHA> to the URL.
+            - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
+            - cortex-sync -i prod correlations verify --all
+    hotfix/*:
+      - step:
+          name: Verify rules with prod
+          deployment: production-verify
+          script:
+            - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
+            - cortex-sync -i prod correlations verify --all
+    "**":  # every other source branch
       - step:
           name: Verify rules with dev
           deployment: dev
           script:
-            # Installs the latest cortex-sync. To pin a version, add @<commit SHA> to the URL.
             - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
             - cortex-sync -i dev correlations verify --all
   branches:
-    main:
+    dev:
+      - step:
+          name: Push rules to dev
+          deployment: dev
+          script:
+            - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
+            # The latest dev, with the versions file of the previous deploy.
+            - git fetch origin dev && git checkout -B dev FETCH_HEAD
+            - cortex-sync -i dev correlations verify --all
+            - cortex-sync -i dev correlations status --detailed
+            - |
+              code=0
+              cortex-sync -i dev correlations push || code=$?
+              # Commit the versions file, also after a partial failure: some rules were pushed.
+              git add correlations
+              if ! git diff --cached --quiet; then
+                git config user.name "cortex-sync"
+                git config user.email "cortex-sync@example.com"
+                git commit -m "Record the push to dev"
+                git pull --rebase origin dev
+                git push origin HEAD:dev
+              fi
+              exit $code
+    master:
       - step:
           name: Push rules to prod
           deployment: production
           script:
             - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
+            # The latest master, with the versions file of the previous deploy.
+            - git fetch origin master && git checkout -B master FETCH_HEAD
             - cortex-sync -i prod correlations verify --all
             - cortex-sync -i prod correlations status --detailed
-            - cortex-sync -i prod correlations push
+            - |
+              code=0
+              cortex-sync -i prod correlations push || code=$?
+              # Commit the versions file, also after a partial failure: some rules were pushed.
+              git add correlations
+              if ! git diff --cached --quiet; then
+                git config user.name "cortex-sync"
+                git config user.email "cortex-sync@example.com"
+                git commit -m "Record the push to prod"
+                git pull --rebase origin master
+                git push origin HEAD:master
+              fi
+              exit $code

@@ -68,8 +68,10 @@ cortex-sync correlations pull --init       # every tenant rule into ./correlatio
 git add .gitignore correlations && git commit -m "Correlation rules from the tenant"
 ```
 
-Commit `correlations/` as a whole, including the hidden `.correlations-versions` file; `pull` and `push` update it,
-so commit it again after either. Never commit `cortex-sync.ini`, the credentials file or `.env`.
+Commit `correlations/` as a whole, including the hidden `.cortex-sync-internals/` folder: it records which rules were
+pulled from or pushed to each tenant, and `push` deletes only those. `pull` and `push` update it, so commit it again
+after either (the example pipelines do that after a push).
+Never commit `cortex-sync.ini`, the credentials file or `.env`.
 
 **3. Change rules on a branch and open a merge request.** Pushing to the tenant is CI's job, after the merge.
 
@@ -84,7 +86,9 @@ git add correlations && git commit -m "Add Okta rule" && git push
 ```
 
 **4. Set up CI.** Copy an [example pipeline](docs/ci.md#examples) and set three variables in the CI system's secret
-store. Pull requests run `verify`; merges to `main` run `verify`, `status` and `push`.
+store. Pull requests run `verify`; merges run `verify`, `status` and `push`, then commit the updated versions file.
+With a dev and a prod tenant, dev follows the `dev` branch and prod follows `master`: see
+[Dev and prod](docs/ci.md#dev-and-prod).
 
 ## Documentation
 

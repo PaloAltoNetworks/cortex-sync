@@ -18,23 +18,33 @@ import pytest
 from cortex_sync.__main__ import main
 from cortex_sync.common.exceptions import ApiError, ContentError
 from cortex_sync.content.correlations import commands
-from cortex_sync.content.correlations.commands import get_correlations
+from cortex_sync.content.correlations.commands import get_correlations as _get_correlations
 from cortex_sync.content.correlations.files import (
     DELETED,
-    VERSIONS_FILE,
+    INTERNALS_DIR,
     load_local_rules,
-    load_versions,
     parse_rule_text,
     rule_file_names,
     rule_hash,
     snake_case,
     to_yaml,
+    versions_path,
 )
+from cortex_sync.content.correlations.files import load_versions as _load_versions
 from cortex_sync.content.correlations.remote import PAGE_SIZE, get_remote_correlations
 from cortex_sync.core.cortex_api import client as client_module
 from cortex_sync.core.cortex_api import endpoints
 
 type Rule = dict[str, Any]
+
+
+def get_correlations(tenant: "FakeTenant", directory: Path, *, instance: str | None = "dev", **kwargs: Any) -> None:  # noqa: ANN401
+    """Pull from the dev instance unless the test names another one."""
+    _get_correlations(tenant, directory, instance=instance, **kwargs)
+
+
+def load_versions(directory: Path, instance: str | None = "dev") -> dict[str, str]:
+    return _load_versions(directory, instance)
 
 
 def _rule(global_rule_id: str | None, **overrides: Any) -> Rule:  # noqa: ANN401
@@ -199,14 +209,15 @@ def test_init_replaces_yaml_files_and_keeps_the_rest(tmp_path: Path, caplog: pyt
     (directory / ".hidden").write_text("hidden\n", encoding="utf-8")
     (directory / "stale.yaml").write_text(to_yaml(_rule("stale")), encoding="utf-8")
     (directory / "hand-named.yaml").write_text(to_yaml(_rule("a")), encoding="utf-8")
-    (directory / VERSIONS_FILE).write_text("stale: 00\n", encoding="utf-8")
+    (directory / INTERNALS_DIR).mkdir()
+    versions_path(directory, "dev").write_text("stale: abc\n", encoding="utf-8")
     tenant = FakeTenant([_rule("a"), _rule("b"), _rule("c")])
 
     with caplog.at_level(logging.INFO):
         get_correlations(tenant, directory, init=True)
 
     assert sorted(path.name for path in directory.iterdir()) == [
-        ".correlations-versions",
+        ".cortex-sync-internals",
         ".hidden",
         "README.md",
         "notes",
@@ -217,7 +228,7 @@ def test_init_replaces_yaml_files_and_keeps_the_rest(tmp_path: Path, caplog: pyt
     assert (directory / "README.md").read_text(encoding="utf-8") == "readme\n"
     assert (directory / "notes" / "x.yaml").read_text(encoding="utf-8") == "old\n"  # subfolders are not touched
     assert (directory / "notes" / "deeper").is_dir()
-    assert load_versions(directory) == {r: rule_hash(_rule(r)) for r in ("a", "b", "c")}
+    assert load_versions(directory) == {r: rule_hash(_rule(r)) for r in ("a", "b", "c")} | {"stale": DELETED}
     assert sorted(path.name for path in tmp_path.iterdir()) == ["rules"]  # no staging or backup folder left behind
     assert "Keeping 1 files in" in caplog.text
     assert "that are not .yaml rule files: README.md\n" in caplog.text  # no hidden files or folders
@@ -235,7 +246,7 @@ def test_init_does_not_warn_about_hidden_files_or_folders(tmp_path: Path, caplog
         get_correlations(FakeTenant([_rule("a")]), directory, init=True)
 
     assert caplog.records == []
-    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, ".gitkeep", "notes", "rule_a.yaml"]
+    assert sorted(path.name for path in directory.iterdir()) == [INTERNALS_DIR, ".gitkeep", "notes", "rule_a.yaml"]
 
 
 def test_init_on_folder_with_only_rule_files_does_not_warn(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -245,7 +256,7 @@ def test_init_on_folder_with_only_rule_files_does_not_warn(tmp_path: Path, caplo
     with caplog.at_level(logging.WARNING):
         get_correlations(FakeTenant([_rule("b")]), directory, init=True)
 
-    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, "rule_b.yaml"]
+    assert sorted(path.name for path in directory.iterdir()) == [INTERNALS_DIR, "rule_b.yaml"]
     assert "Keeping" not in caplog.text
 
 
@@ -261,7 +272,7 @@ def test_init_never_follows_symlinks(tmp_path: Path) -> None:
 
     get_correlations(FakeTenant([_rule("a")]), directory, init=True)
 
-    assert sorted(path.name for path in directory.iterdir()) == [VERSIONS_FILE, "link-to-dir", "rule_a.yaml"]
+    assert sorted(path.name for path in directory.iterdir()) == [INTERNALS_DIR, "link-to-dir", "rule_a.yaml"]
     assert (directory / "link-to-dir").is_symlink()
     assert sorted(path.name for path in outside.iterdir()) == ["precious.txt"]
     assert (outside / "precious.txt").read_text(encoding="utf-8") == "keep me\n"
@@ -298,7 +309,7 @@ def test_init_through_symlinked_folder_keeps_the_link(tmp_path: Path) -> None:
     get_correlations(FakeTenant([_rule("a")]), link, init=True)
 
     assert link.is_symlink()
-    assert sorted(path.name for path in real.iterdir()) == [VERSIONS_FILE, "old.txt", "rule_a.yaml"]
+    assert sorted(path.name for path in real.iterdir()) == [INTERNALS_DIR, "old.txt", "rule_a.yaml"]
 
 
 def test_init_keeps_folder_permissions(tmp_path: Path) -> None:
@@ -469,7 +480,7 @@ def test_update_removes_files_of_rules_deleted_in_the_tenant(tmp_path: Path) -> 
     get_correlations(FakeTenant([_rule("keep")]), directory, init=False)
 
     assert _yaml_names(directory) == ["new-local.yaml", "rule_keep.yaml"]  # a rule never pulled is not touched
-    # The deleted ID is marked deleted, so status is clean and a push to another tenant deletes it there too.
+    # The ID is never dropped: it is marked deleted, so status is clean.
     assert load_versions(directory) == {"keep": rule_hash(_rule("keep")), "gone": DELETED}
 
 
@@ -481,7 +492,7 @@ def test_update_after_a_delete_in_the_tenant_leaves_status_clean(
     get_correlations(FakeTenant([_rule("keep")]), directory, init=False)
     capsys.readouterr()
 
-    commands.status(directory)
+    commands.status(directory, "dev")
 
     assert capsys.readouterr().out == "Added: 0, Modified: 0, Deleted: 0\n"
 
@@ -519,14 +530,15 @@ def test_update_recreates_a_file_deleted_locally(tmp_path: Path) -> None:
     assert _yaml_names(directory) == ["rule_a.yaml"]
 
 
-def test_init_forgets_rules_deleted_in_the_tenant(tmp_path: Path) -> None:
+@pytest.mark.parametrize("init", [True, False], ids=["init", "update"])
+def test_ids_are_never_removed_from_the_versions_file(tmp_path: Path, init: bool) -> None:
     directory = tmp_path / "rules"
     get_correlations(FakeTenant([_rule("keep"), _rule("gone")]), directory, init=True)
-    get_correlations(FakeTenant([_rule("keep")]), directory, init=False)
 
-    get_correlations(FakeTenant([_rule("keep")]), directory, init=True)
+    get_correlations(FakeTenant([_rule("other")]), directory, init=init)
+    get_correlations(FakeTenant([_rule("keep")]), directory, init=init)
 
-    assert load_versions(directory) == {"keep": rule_hash(_rule("keep"))}
+    assert load_versions(directory) == {"keep": rule_hash(_rule("keep")), "gone": DELETED, "other": DELETED}
 
 
 def test_second_update_changes_no_file(tmp_path: Path) -> None:
@@ -774,7 +786,7 @@ def test_versions_file_format(tmp_path: Path) -> None:
 
     get_correlations(FakeTenant(rules), directory, init=True)
 
-    lines = (directory / VERSIONS_FILE).read_text(encoding="utf-8").splitlines()
+    lines = versions_path(directory, "dev").read_text(encoding="utf-8").splitlines()
     assert lines[0] == "# Generated by cortex-sync. Do not edit."
     assert lines[1:] == [f"{r}: {rule_hash(_rule(r))}" for r in ("a", "b", "c")]
 
@@ -799,6 +811,99 @@ def test_versions_file_tracks_update(tmp_path: Path) -> None:
     assert set(second) == {"a", "b"}
     assert second["a"] != first["a"]
     assert second["a"] == rule_hash(_rule("a", severity="SEV_020_LOW"))
+
+
+@pytest.mark.parametrize("init", [True, False], ids=["init", "update"])
+def test_pull_leaves_the_versions_files_of_other_instances_alone(tmp_path: Path, init: bool) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("a"), _rule("p")]), directory, init=True, instance="prod")
+    before = versions_path(directory, "prod").read_bytes()
+
+    get_correlations(FakeTenant([_rule("a"), _rule("d")]), directory, init=init, instance="dev")
+
+    assert versions_path(directory, "prod").read_bytes() == before
+    assert set(load_versions(directory, "dev")) == {"a", "d"}
+    assert sorted(path.name for path in (directory / INTERNALS_DIR).iterdir()) == [
+        ".correlations-versions.dev",
+        ".correlations-versions.prod",
+    ]
+
+
+def test_update_keeps_the_files_of_rules_pulled_only_from_another_instance(tmp_path: Path) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("a"), _rule("p")]), directory, init=True, instance="prod")
+
+    get_correlations(FakeTenant([_rule("a")]), directory, init=False, instance="dev")
+
+    assert _yaml_names(directory) == ["rule_a.yaml", "rule_p.yaml"]
+
+
+def test_init_warns_about_rules_of_other_instances_left_without_a_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("a"), _rule("p")]), directory, init=True, instance="prod")
+
+    with caplog.at_level(logging.WARNING):
+        get_correlations(FakeTenant([_rule("a")]), directory, init=True, instance="dev")
+
+    assert "1 rules in .correlations-versions.prod have no rule file now" in caplog.text
+    assert caplog.text.rstrip().endswith("before you commit: p")
+
+
+def test_init_failure_leaves_every_versions_file_as_it_was(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("p")]), directory, init=True, instance="prod")
+    get_correlations(FakeTenant([_rule("d")]), directory, init=False, instance="dev")
+    before = _snapshot(directory)
+    real_rename = Path.rename
+
+    def rename(self: Path, target: Path) -> Path:
+        if self.name.startswith(".rules-new-"):
+            raise OSError(13, "Permission denied")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+
+    with pytest.raises(ContentError, match="Permission denied"):
+        get_correlations(FakeTenant([_rule("x")]), directory, init=True, instance="dev")
+
+    assert _snapshot(directory) == before
+
+
+@pytest.mark.parametrize("init", [True, False], ids=["init", "update"])
+def test_an_unreadable_versions_file_stops_the_pull(tmp_path: Path, init: bool) -> None:
+    """Going on would write a new file without the IDs the old one lists."""
+    directory = tmp_path / "rules"
+    get_correlations(FakeTenant([_rule("a")]), directory, init=True)
+    versions_path(directory, "dev").write_text("<<<<<<< HEAD\na: 00\n", encoding="utf-8")
+    before = _snapshot(directory)
+    tenant = FakeTenant([_rule("b")])
+
+    with pytest.raises(ContentError, match="restore it from Git"):
+        get_correlations(tenant, directory, init=init)
+
+    assert _snapshot(directory) == before
+    assert tenant.calls == []
+
+
+@pytest.mark.parametrize(
+    ("instance", "name"),
+    [(None, "prod"), ("dev", "dev"), ("Prod", "prod"), ("eu-1_a", "eu-1_a")],
+)
+def test_versions_file_name(tmp_path: Path, instance: str | None, name: str) -> None:
+    assert versions_path(tmp_path, instance) == tmp_path / INTERNALS_DIR / f".correlations-versions.{name}"
+
+
+@pytest.mark.parametrize("instance", ["", "../x", "a/b", "a b", "a.b", "é", "x" * 65, "dev\n"])
+def test_an_instance_name_unsafe_in_a_file_name_stops_before_any_call(tmp_path: Path, instance: str) -> None:
+    tenant = FakeTenant([_rule("a")])
+
+    with pytest.raises(ContentError, match="cannot be used in a versions file name"):
+        get_correlations(tenant, tmp_path / "rules", init=True, instance=instance)
+
+    assert tenant.calls == []
+    assert not (tmp_path / "rules").exists()
 
 
 # --- command line --------------------------------------------------------------------------------------------------
@@ -849,6 +954,7 @@ def test_cli_pull_init_end_to_end(
     captured = capsys.readouterr()
     assert code == 0, captured.err
     assert len(_yaml_names(tmp_path / "content" / "correlations")) == 150
+    assert len(load_versions(tmp_path / "content" / "correlations", "dev")) == 150  # named after the only instance
     assert all(url.endswith(endpoints.CORRELATIONS_GET) for url in session.urls)
     assert [b["request_data"] for b in session.bodies] == [
         {"search_from": 0, "search_to": 100},

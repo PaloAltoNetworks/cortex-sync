@@ -9,7 +9,11 @@
 # Bitbucket passes them to every step as environment variables.
 # Or put them in a deployment environment (Repository settings > Deployments) and add "deployment: <name>" to
 # the main step; with Bitbucket Premium, limit that environment to main.
-# The rules are in ./correlations; set CORTEX_SYNC_CORRELATIONS_DIR for another folder.
+# The rules are in ./correlations. For another folder, set CORTEX_SYNC_CORRELATIONS_DIR and change it in "git add".
+# Without -i the tenant is called "prod". If your config file names it differently, add -i <name> to status and push.
+# push records its result in the versions file, and the main step commits it to main. If main has branch
+# restrictions, allow the pipeline to push to it. That commit may start the pipeline once more; it finds nothing to
+# push, commits nothing and stops there.
 
 image: python:3.12
 
@@ -28,6 +32,20 @@ pipelines:
           name: Push rules to the tenant
           script:
             - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
+            # The latest main, with the versions file of the previous deploy.
+            - git fetch origin main && git checkout -B main FETCH_HEAD
             - cortex-sync correlations verify --all
             - cortex-sync correlations status --detailed
-            - cortex-sync correlations push
+            - |
+              code=0
+              cortex-sync correlations push || code=$?
+              # Commit the versions file, also after a partial failure: some rules were pushed.
+              git add correlations
+              if ! git diff --cached --quiet; then
+                git config user.name "cortex-sync"
+                git config user.email "cortex-sync@example.com"
+                git commit -m "Record the push to the tenant"
+                git pull --rebase origin main
+                git push origin HEAD:main
+              fi
+              exit $code

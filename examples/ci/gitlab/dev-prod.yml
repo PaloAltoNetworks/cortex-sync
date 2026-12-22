@@ -1,14 +1,25 @@
 # cortex-sync with a dev and a prod tenant on GitLab CI/CD. Copy to .gitlab-ci.yml.
 #
-# Merge request: verify every rule with the dev tenant. Merge to main: verify with prod, show the changes, push to prod.
+# The dev tenant follows the dev branch, prod follows master (use your own branch names):
+#   merge request into dev      verify every rule with dev
+#   merge to dev                push to dev, commit dev's versions file to dev
+#   merge request into master   verify every rule with prod
+#   merge to master             push to prod, commit prod's versions file to master
 #
-# Settings > CI/CD > Variables: add each variable twice, once per environment scope, with that tenant's value
+# Settings > CI/CD > Variables: add each variable three times, once per environment scope, with that tenant's value
 # (mask the key ID and the key):
-#   CORTEX_SYNC_XSIAM_URL    scope "dev" and scope "production"
-#   CORTEX_SYNC_API_KEY_ID   scope "dev" and scope "production"
-#   CORTEX_SYNC_API_KEY      scope "dev" and scope "production"
-# Mark the "production" ones "Protected" so only protected branches (main) get the prod key.
-# A job sees only the variables of its own environment. -i only sets the name shown in the output.
+#   CORTEX_SYNC_XSIAM_URL    scopes "dev", "production" and "production-verify"
+#   CORTEX_SYNC_API_KEY_ID   scopes "dev", "production" and "production-verify"
+#   CORTEX_SYNC_API_KEY      scopes "dev", "production" and "production-verify"
+# "production-verify" is prod for merge requests: give it another key, with the lowest role that can run verify.
+# Mark the "production" ones "Protected" so only protected branches get the key that writes.
+#
+# The deploy jobs commit the versions file. For that, make dev and master protected branches and add the variable
+#   GIT_PUSH_TOKEN   a project access token with the write_repository scope and a role that may push to both
+# and mark it "Masked" and "Protected".
+#
+# A job sees only the variables of its own environment. -i names the tenant and chooses its versions file,
+# correlations/.cortex-sync-internals/.correlations-versions.<name>.
 
 image: python:3.12
 
@@ -19,24 +30,76 @@ default:
     # Installs the latest cortex-sync. To pin a version, add @<commit SHA> to the URL.
     - pip install "cortex-sync @ git+https://github.com/PaloAltoNetworks/cortex-sync.git"
 
-verify:
+verify-dev:
   stage: verify
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "dev"
   environment:
     name: dev
-    action: verify  # uses the dev variables without recording a deployment
+    action: verify  # uses the variables without recording a deployment
   script:
     - cortex-sync -i dev correlations verify --all
 
-deploy:
-  stage: deploy
+verify-prod:
+  stage: verify
   rules:
-    - if: $CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "master"
   environment:
-    name: production
-  resource_group: cortex-sync-deploy  # one push at a time
+    name: production-verify
+    action: verify  # uses the variables without recording a deployment
   script:
     - cortex-sync -i prod correlations verify --all
+
+deploy-dev:
+  stage: deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == "dev" && $CI_PIPELINE_SOURCE == "push"
+      changes: ["correlations/*.yaml"]  # not the versions files, so the commit of a deploy starts no other deploy
+  environment:
+    name: dev
+  resource_group: cortex-sync-dev  # one push to dev at a time
+  script:
+    # The latest dev, with the versions file of the previous deploy.
+    - git fetch origin dev && git checkout -B dev FETCH_HEAD
+    - cortex-sync -i dev correlations verify --all
+    - cortex-sync -i dev correlations status --detailed
+    - |
+      code=0
+      cortex-sync -i dev correlations push || code=$?
+      # Commit the versions file, also after a partial failure: some rules were pushed.
+      git add correlations
+      if ! git diff --cached --quiet; then
+        git config user.name "cortex-sync"
+        git config user.email "cortex-sync@example.com"
+        git commit -m "Record the push to dev"
+        git pull --rebase origin dev
+        git push "https://oauth2:${GIT_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" HEAD:dev
+      fi
+      exit $code
+
+deploy-prod:
+  stage: deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master" && $CI_PIPELINE_SOURCE == "push"
+      changes: ["correlations/*.yaml"]  # not the versions files, so the commit of a deploy starts no other deploy
+  environment:
+    name: production
+  resource_group: cortex-sync-prod  # one push to prod at a time
+  script:
+    # The latest master, with the versions file of the previous deploy.
+    - git fetch origin master && git checkout -B master FETCH_HEAD
+    - cortex-sync -i prod correlations verify --all
     - cortex-sync -i prod correlations status --detailed
-    - cortex-sync -i prod correlations push
+    - |
+      code=0
+      cortex-sync -i prod correlations push || code=$?
+      # Commit the versions file, also after a partial failure: some rules were pushed.
+      git add correlations
+      if ! git diff --cached --quiet; then
+        git config user.name "cortex-sync"
+        git config user.email "cortex-sync@example.com"
+        git commit -m "Record the push to prod"
+        git pull --rebase origin master
+        git push "https://oauth2:${GIT_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" HEAD:master
+      fi
+      exit $code

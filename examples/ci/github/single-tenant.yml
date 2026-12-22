@@ -10,7 +10,11 @@
 # that environment a deployment branch rule to limit who can use the key.
 # Pull requests from forks get no secrets.
 # The secrets are given to the cortex-sync step only, not to checkout, setup-python or pip install.
-# The rules are in ./correlations; set CORTEX_SYNC_CORRELATIONS_DIR for another folder.
+# The rules are in ./correlations. For another folder, set CORTEX_SYNC_CORRELATIONS_DIR and change it in
+# "paths" and "git add".
+# Without -i the tenant is called "prod". If your config file names it differently, add -i <name> to status and push.
+# push records its result in the versions file, and the last step commits it to main (contents: write). If main is
+# protected, let GitHub Actions bypass the rule, or give the checkout step a token that can push to main.
 
 name: cortex-sync
 
@@ -18,6 +22,7 @@ on:
   pull_request:
   push:
     branches: [main]
+    paths: ["correlations/*.yaml"]  # not the versions file, so the commit of a deploy starts no other deploy
 
 jobs:
   verify:
@@ -41,8 +46,12 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     concurrency: cortex-sync-deploy  # one push at a time
+    permissions:
+      contents: write  # to commit the versions file
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main  # the latest main, with the versions file of the previous deploy
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -56,3 +65,14 @@ jobs:
           cortex-sync correlations verify --all
           cortex-sync correlations status --detailed
           cortex-sync correlations push
+      - name: Commit the versions file
+        if: ${{ !cancelled() }}  # also after a partial failure: some rules were pushed
+        run: |
+          git add correlations
+          if ! git diff --cached --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Record the push to the tenant"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi

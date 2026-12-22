@@ -184,6 +184,12 @@ def load_correlations_dir(path: Path | None) -> Path:
     return _load_content(_read_config_file(path), path).correlations_dir
 
 
+def load_instance_name(path: Path | None, instance_name: str | None) -> str | None:
+    """Only the instance name (``-i``, or the only instance in the config file), for commands that make no API call: no
+    URL or key is read."""
+    return _select_instance(_read_config_file(path), instance_name, path)[0]
+
+
 def _setting(
     env_name: str | None, parser: configparser.ConfigParser, path: Path | None, section: str | None, key: str
 ) -> tuple[str, str]:
@@ -216,6 +222,8 @@ def _select_instance(
     if not known:
         return name, None
     listing = ", ".join(known)
+    if len({instance.lower() for instance in known}) < len(known):
+        raise ConfigError(f"{path} defines instances whose names differ only in case ({listing}); rename one")
     if name is None:
         if len(known) > 1:
             raise ConfigError(f"{path} defines several instances ({listing}); choose one with --instance")

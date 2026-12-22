@@ -11,7 +11,7 @@ import tempfile
 import textwrap
 import uuid
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +19,9 @@ from cortex_sync.common.exceptions import ContentError
 from cortex_sync.content.correlations.files import (
     DELETED,
     GLOBAL_RULE_ID,
+    INTERNALS_DIR,
     NAME,
     RULE_SUFFIX,
-    VERSIONS_FILE,
     LocalRule,
     blank_rule,
     check_case_collisions,
@@ -30,14 +30,16 @@ from cortex_sync.content.correlations.files import (
     is_valid_global_rule_id,
     load_local_rules,
     load_versions,
+    other_versions_paths,
+    pulled_versions,
     read_rule_file,
+    read_versions,
     rule_file_names,
-    rule_hash,
     same_rule,
     shown_path,
     to_yaml,
+    versions_path,
     write_text_atomic,
-    write_version_hashes,
     write_versions,
     yaml_files,
 )
@@ -52,7 +54,7 @@ logger = logging.getLogger(__name__)
 
 type Rule = dict[str, Any]
 
-_MAX_LISTING = 300  # characters of file names shown when --init keeps files that are not rules
+_MAX_LISTING = 300  # characters of file names or rule IDs shown in a --init warning
 
 
 def pull(config: AppConfig, *, init: bool, update: bool) -> None:
@@ -63,6 +65,7 @@ def pull(config: AppConfig, *, init: bool, update: bool) -> None:
     get_correlations(
         client,
         config.content.correlations_dir,
+        instance=config.instance.name,
         init=init,
         config_path=config.config_path,
         max_workers=config.sync.max_workers,
@@ -70,14 +73,21 @@ def pull(config: AppConfig, *, init: bool, update: bool) -> None:
 
 
 def get_correlations(
-    client: CorrelationsReader, directory: Path, *, init: bool, config_path: Path | None = None, max_workers: int = 1
+    client: CorrelationsReader,
+    directory: Path,
+    *,
+    instance: str | None,
+    init: bool,
+    config_path: Path | None = None,
+    max_workers: int = 1,
 ) -> None:
     """Pull every custom rule into ``directory``.
 
     ``init`` replaces the ``.yaml`` files with the tenant's rules (other files are kept). Otherwise (update) files are
     created, rewritten and renamed from the tenant, and files of rules deleted in the tenant are removed. Either way
-    each file is named after its rule (see ``rule_file_names``) and the versions file is rewritten from the tenant's
-    rules. Nothing on disk changes until the tenant has been read completely and every check has passed.
+    each file is named after its rule (see ``rule_file_names``) and the tenant's rules are recorded in the versions
+    file of ``instance`` (``prod`` when None), which never loses an ID; other instances' versions files are not changed.
+    Nothing on disk changes until the tenant has been read completely and every check has passed.
     ``config_path`` is the config file in use; ``init`` refuses to clear a folder that holds it.
     ``max_workers`` tenant pages are read at the same time.
     """
@@ -86,7 +96,8 @@ def get_correlations(
     if init:
         _check_safe_to_clear(directory, config_path)
     local = {} if init else load_local_rules(directory)
-    versions = {} if init else load_versions(directory)
+    versions = load_versions(directory, instance)
+    others = {path: read_versions(path) for path in other_versions_paths(directory, instance)} if init else {}
     remote = get_remote_correlations(client, max_workers=max_workers)
     _check_remote_ids(remote)
     if not remote:
@@ -94,12 +105,30 @@ def get_correlations(
         return
     try:
         if init:
-            _init(directory, remote)
+            _init(directory, remote, instance, versions)
         else:
             _update(directory, remote, local, versions)
-            _write_pulled_versions(directory, remote, versions)
+            write_versions(versions_path(directory, instance), pulled_versions(versions, remote))
     except OSError as exc:
         raise ContentError(f"Cannot write rule files in {directory}: {exc}") from exc
+    _warn_about_other_instances(others, {str(rule[GLOBAL_RULE_ID]) for rule in remote})
+
+
+def _warn_about_other_instances(others: Mapping[Path, Mapping[str, str]], in_files: Set[str]) -> None:
+    """After ``--init``: name the rules listed in other instances' versions files that have no rule file now. The rule
+    files are shared, so the next push to such a tenant deletes them there."""
+    for path, versions in others.items():
+        missing = sorted(
+            rule_id for rule_id, digest in versions.items() if digest != DELETED and rule_id not in in_files
+        )
+        if missing:
+            logger.warning(
+                "%d rules in %s have no rule file now, so the next push to that tenant deletes them. To keep them, run "
+                "pull --update from that tenant before you commit: %s",
+                len(missing),
+                path.name,
+                textwrap.shorten(", ".join(missing), width=_MAX_LISTING, placeholder=" ..."),
+            )
 
 
 def _check_safe_to_clear(directory: Path, config_path: Path | None) -> None:
@@ -138,10 +167,11 @@ def _check_remote_ids(remote: list[Rule]) -> None:
     check_case_collisions(str(rule[GLOBAL_RULE_ID]) for rule in remote)
 
 
-def _init(directory: Path, remote: list[Rule]) -> None:
-    """Replace the ``.yaml`` files and the versions file with the tenant's rules and a new versions file.
+def _init(directory: Path, remote: list[Rule], instance: str | None, versions: Mapping[str, str]) -> None:
+    """Replace the ``.yaml`` files with the tenant's rules and record them in the versions file of ``instance``.
 
-    Everything else in the folder (other files, subfolders, symlinks) is kept, with a warning that lists it.
+    The internals folder is copied, so other instances' versions files stay as they are. Everything else in the folder
+    (other files, subfolders, symlinks) is kept, with a warning that lists it.
     The new folder is built next to the old one, the kept entries are moved into it, then it is swapped in with two
     renames. If anything fails, the kept entries are moved back and the old folder is put back, so the folder is left
     as it was. Symlinks are moved or removed, never followed. When ``directory`` is itself a symlink, the folder it
@@ -154,12 +184,14 @@ def _init(directory: Path, remote: list[Rule]) -> None:
     try:
         names = rule_file_names(remote)
         dump_correlations(target, [(staging / names[str(rule[GLOBAL_RULE_ID])], rule) for rule in remote])
-        write_versions(staging, remote)
+        if (target / INTERNALS_DIR).is_dir():
+            shutil.copytree(target / INTERNALS_DIR, staging / INTERNALS_DIR, symlinks=True)
+        write_versions(versions_path(staging, instance), pulled_versions(versions, remote))
         if target.is_dir():
             others = _other_entries(target)
             _warn_about_other_entries(target, others)
             staging.chmod(stat.S_IMODE(target.stat().st_mode))  # keep the folder's permissions
-            for path in others:  # no name clash: staging holds only .yaml files and the versions file
+            for path in others:  # no name clash: staging holds only .yaml files and the internals
                 path.rename(staging / path.name)
                 moved.append(path)
             _swap(target, staging)
@@ -173,12 +205,12 @@ def _init(directory: Path, remote: list[Rule]) -> None:
 
 
 def _other_entries(directory: Path) -> list[Path]:
-    """Entries ``--init`` keeps: everything except ``*.yaml`` files (and symlinks, never followed) and the versions
-    file. Subfolders are kept even when their name ends with ``.yaml``."""
+    """Entries ``--init`` keeps: everything except ``*.yaml`` files (and symlinks, never followed) and the internals
+    folder (copied instead). Subfolders are kept even when their name ends with ``.yaml``."""
     return [
         path
         for path in sorted(directory.iterdir())
-        if path.name != VERSIONS_FILE
+        if path.name != INTERNALS_DIR
         and not (path.name.endswith(RULE_SUFFIX) and (path.is_symlink() or not path.is_dir()))
     ]
 
@@ -304,15 +336,6 @@ def dump_correlations(directory: Path, writes: list[tuple[Path, Rule]]) -> None:
         write_text_atomic(path, to_yaml(rule))
 
 
-def _write_pulled_versions(directory: Path, remote: list[Rule], versions: Mapping[str, str]) -> None:
-    """Record the tenant's rules. IDs already in the versions file but no longer in the tenant are marked ``deleted``
-    until the next ``pull --init``, so a push to another tenant (dev to prod) deletes them there too."""
-    hashes = {str(rule[GLOBAL_RULE_ID]): rule_hash(rule) for rule in remote}
-    gone = dict.fromkeys((rule_id for rule_id in versions if rule_id not in hashes), DELETED)
-    if write_version_hashes(directory, gone | hashes):
-        logger.debug("Updated the versions file: %d tenant rules, %d deleted in the tenant", len(hashes), len(gone))
-
-
 def new(directory: Path, name: str) -> None:
     """Create a rule file named after ``name`` (see ``rule_file_names``) in ``directory``, with the fields of the first
     readable rule file, every value empty except a new ``global_rule_id`` (a UUID) and ``name``.
@@ -351,16 +374,18 @@ def new(directory: Path, name: str) -> None:
     logger.info("Created new rule file %s", shown_path(target))
 
 
-def status(directory: Path, *, detailed: bool = False) -> None:
-    """Print how many local rules in ``directory`` were added, modified and deleted since the last pull or push.
+def status(directory: Path, instance: str | None, *, detailed: bool = False) -> None:
+    """Print how many local rules in ``directory`` were added, modified and deleted since the last pull or
+    push of ``instance`` (``prod`` when None).
 
-    Compares the rule files with the versions file. ``detailed`` also lists each changed ``global_rule_id``.
-    Needs no tenant: no instance, URL, key or API call.
+    Compares the rule files with the versions file of the instance. ``detailed`` also lists each changed
+    ``global_rule_id``. Needs no URL, key or API call.
     """
     local = load_local_rules(directory)
-    if local and not (directory / VERSIONS_FILE).exists():
-        logger.warning("%s not found in %s; every rule counts as added", VERSIONS_FILE, directory)
-    changes = compute_changes(local, load_versions(directory))
+    path = versions_path(directory, instance)
+    if local and not path.exists():
+        logger.warning("%s not found; every rule counts as added", shown_path(path))
+    changes = compute_changes(local, read_versions(path))
     if detailed:
         for rule_id, change in changes.items():
             print(f"{rule_id}  {change}")
@@ -369,7 +394,7 @@ def status(directory: Path, *, detailed: bool = False) -> None:
 
 
 def push(config: AppConfig, *, fail_fast: bool = False, allow_delete_all: bool = False) -> int:
-    """Update the tenant from the local rule files and record the result in the versions file.
+    """Update the tenant from the local rule files and record the result in the instance's versions file.
 
     Return the exit code: 0 all pushed, 1 some rules failed or the versions file could not be written.
     Raises PushAbortedError (exit code 2) when it stops before writing anything.
@@ -379,6 +404,7 @@ def push(config: AppConfig, *, fail_fast: bool = False, allow_delete_all: bool =
     return update_remote_correlations(
         client,
         config.content.correlations_dir,
+        instance=config.instance.name,
         batch_size=config.sync.batch_size,
         max_workers=config.sync.max_workers,
         fail_fast=fail_fast,

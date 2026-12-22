@@ -8,7 +8,12 @@
 #   CORTEX_SYNC_API_KEY      the API key
 # GitLab passes them to every job as environment variables. Marking them "Protected" limits them to protected
 # branches, but then merge request pipelines do not get them either.
-# The rules are in ./correlations; set CORTEX_SYNC_CORRELATIONS_DIR for another folder.
+# The rules are in ./correlations. For another folder, set CORTEX_SYNC_CORRELATIONS_DIR and change it in
+# "changes" and "git add".
+# Without -i the tenant is called "prod". If your config file names it differently, add -i <name> to status and push.
+# push records its result in the versions file, and the deploy job commits it to main. For that, add the variable
+#   GIT_PUSH_TOKEN   a project access token with the write_repository scope and a role that may push to main
+# and mark it "Masked" and "Protected".
 
 image: python:3.12
 
@@ -30,8 +35,23 @@ deploy:
   stage: deploy
   rules:
     - if: $CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"
+      changes: ["correlations/*.yaml"]  # not the versions file, so the commit of a deploy starts no other deploy
   resource_group: cortex-sync-deploy  # one push at a time
   script:
+    # The latest main, with the versions file of the previous deploy.
+    - git fetch origin main && git checkout -B main FETCH_HEAD
     - cortex-sync correlations verify --all
     - cortex-sync correlations status --detailed
-    - cortex-sync correlations push
+    - |
+      code=0
+      cortex-sync correlations push || code=$?
+      # Commit the versions file, also after a partial failure: some rules were pushed.
+      git add correlations
+      if ! git diff --cached --quiet; then
+        git config user.name "cortex-sync"
+        git config user.email "cortex-sync@example.com"
+        git commit -m "Record the push to the tenant"
+        git pull --rebase origin main
+        git push "https://oauth2:${GIT_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" HEAD:main
+      fi
+      exit $code

@@ -11,7 +11,7 @@ config file).
 |---|---|---|
 | [`config check`](#config-check) | Show the settings in use and test the connection | |
 | [`correlations pull`](#correlations-pull) | Download rules from the tenant into local files | `--init` or `--update` (choose one) |
-| [`correlations status`](#correlations-status) | Show local changes since the last pull or push (no tenant, no API call) | `--detailed` |
+| [`correlations status`](#correlations-status) | Show local changes since the last pull or push (no key, no API call) | `--detailed` |
 | [`correlations push`](#correlations-push) | Upload local changes to the tenant | `--fail-fast`, `--allow-delete-all` |
 | [`correlations verify`](#correlations-verify) | Check rule files with the tenant, without saving them | `-a/--all` or `-f FILE` (choose one) |
 | [`correlations test`](#correlations-test) | Run a rule's XQL over a time range, without saving | `-f FILE (--relative-time 10m \| --start-time T --end-time T) [--output FILE] [--timeout S]` |
@@ -37,15 +37,18 @@ Prints the settings in use and makes one read-only API call. See
 so they can be committed to Git. It never changes the tenant. Exactly one option is required:
 
 - `--init` makes the rule files an exact copy of the tenant. It reads every rule first, then **deletes every
-  `.yaml` file in the folder** and the versions file, and writes one file per rule and a new versions file. Other
-  files and subfolders (READMEs, notes) are kept, and a warning lists the kept files (hidden ones are not listed).
-  If the tenant has no custom rules, nothing changes.
+  `.yaml` file in the folder** and writes one file per rule. Other files and subfolders (READMEs, notes) are kept, and
+  a warning lists the kept files (hidden ones are not listed). If the tenant has no custom rules, nothing changes.
+  The rule files are shared by all instances: a rule that only another tenant has loses its file, and the next push to
+  that tenant would delete it. A warning lists those rules; run `pull --update` from that tenant before you commit to
+  keep them.
 - `--update` matches local files to tenant rules by the `global_rule_id` inside the file. A new rule gets a new
   file, a changed rule's file is rewritten, a rule renamed in the tenant has its file renamed to match, and an
   unchanged one is skipped (the tenant wins). A rule deleted in the tenant has its file removed; files of rules
-  never pulled are left alone, and their file names are never given to tenant rules. New files are written before
-  old ones are removed. Formatting-only differences do not count, so running it twice in a row changes nothing the
-  second time.
+  never pulled from this tenant (new ones, or another tenant's) are left alone, and their file names are never
+  given to tenant rules. New files are written before old ones are removed. Formatting-only differences do not
+  count, so running it twice in a row changes nothing the second time. Pull before you edit: your edits to rules the
+  tenant has are overwritten.
 
 ```console
 $ cortex-sync correlations pull --init
@@ -69,18 +72,18 @@ is_enabled: true
 ...
 ```
 
-`pull` also writes the versions file `.correlations-versions` in the same folder (`push` updates it too). Commit it
-with the rule files and do not edit it: `status` and `push` compare the files with it (see
-[The versions file](#the-versions-file)).
+`pull` also records the tenant's rules in the instance's versions file,
+`.cortex-sync-internals/.correlations-versions.<instance>` in the same folder. Commit it with the rule files and do not
+edit it: `status` and `push` compare the files with it (see [The versions files](#the-versions-files)).
 
 If anything goes wrong, the command exits `1` and the local files are unchanged (see
 [How pull keeps files safe](#how-pull-keeps-files-safe)).
 
 ## `correlations status`
 
-`status` shows how many rule files were added, modified and deleted since the last `pull` or `push`, by comparing the
-files with the versions file. It needs no tenant settings (no URL, key or instance; only the rules folder), makes no API
-call and changes nothing. Formatting-only edits do not count. `--detailed` also lists each changed
+`status` shows how many rule files were added, modified and deleted since the last `pull` or `push` of the instance, by
+comparing the files with its versions file. It needs no URL or key, makes no API call and changes nothing; with several
+instances, choose one with `-i`. Formatting-only edits do not count. `--detailed` also lists each changed
 `global_rule_id`:
 
 ```console
@@ -100,17 +103,18 @@ Without a versions file every rule counts as added. A rule file that cannot be p
 
 ## `correlations push`
 
-`push` makes the tenant match the rule files (local wins), then records the result in the versions file. It never
-changes the rule files. It is meant to run in CI after a merge to `main` (see [CI](ci.md)); a local run gives the
-same result.
+`push` makes the tenant match the rule files (local wins), then records the result in the instance's versions file. It
+never changes the rule files. It is meant to run in CI after a merge (see [CI](ci.md)); a local run gives the same
+result.
 
 - A rule file not in the tenant is **created**; one that differs from the tenant rule is **updated**; identical
   rules are skipped.
-- A rule in the versions file whose file was deleted in Git is **deleted** from the tenant. This includes rules
-  already marked `deleted`: a rule deleted in Git that comes back in the tenant with the same `global_rule_id` (pushed
-  from an old branch, or inserted by hand) is deleted again.
-- Tenant rules that are neither in the rule files nor in the versions file (for example created in the UI and not
-  pulled yet) are left alone.
+- A tenant rule with no rule file is **deleted** only when this instance's versions file lists it: it was pulled from or
+  pushed to this tenant before, so its file was deleted in Git. This includes rules marked `deleted`: one that comes
+  back in the tenant with the same `global_rule_id` (pushed from an old branch, or inserted by hand) is deleted again.
+- A tenant rule with no rule file that the versions file does not list is **drift** (for example created in the UI and
+  not pulled yet): push names it in the log and leaves it alone. Rules handled only in another tenant count as drift
+  too, so deleting a rule pulled from dev deletes it in prod only if Git pulled it from or pushed it to prod as well.
 - Everything is checked before the first write, including asking the tenant to verify each rule to send. Any
   problem stops the command with exit `2` and nothing is sent.
 - When no rule file is left for any rule in the versions file (an emptied folder, a checkout without the rule
@@ -118,10 +122,9 @@ same result.
   `--allow-delete-all`. Deleting some of the rules needs no flag.
 - A rule the tenant rejects fails only that rule, and the push goes on. `--fail-fast` stops after the first
   failure; the rules not sent are reported as `skipped`. Nothing is rolled back.
-- Afterwards the versions file holds the hash of each rule file now in the tenant and marks each deleted rule
-  `deleted`, so `status` is clean. Failed and skipped rules keep their line. After a push from your computer,
-  commit `.correlations-versions`. In CI the change is not committed, which is safe: the next pull records the same
-  state.
+- Afterwards the versions file holds the hash of each rule file now in the tenant (created, updated or already
+  identical) and marks each deleted rule `deleted`, so `status` is clean. Failed and skipped rules keep their line, and
+  drift is not recorded. Commit the file: the [example pipelines](ci.md) do it after each deploy.
 
 ```console
 $ cortex-sync -i prod correlations push
@@ -149,10 +152,9 @@ To recover from a partial push, fix the cause and run `push` again: it compares 
 sends only what still differs. If the versions file could not be written (exit `1`), run `push` again too: it sends
 nothing new and writes the file.
 
-**Pull before you start a change.** Deletes are found against the committed versions file. A rule that only CI
-pushed (added by another merge request) is not in it until someone pulls, so deleting its file deletes nothing. To
-remove a rule that was added by a merge request, pull, delete its file, and merge; reverting the merge request that
-added it does not delete it.
+**Commit the versions file after every push.** Deletes are found against the committed file. If a push added a rule and
+its versions file was never committed, deleting that rule's file later deletes nothing: the rule is drift. The next push
+or pull while the rule file still exists records it again.
 
 ## `correlations verify`
 
@@ -304,11 +306,12 @@ differ only in case are rejected. A `global_rule_id` that looks like a number mu
 `pull --update` renames a file when its rule is renamed in the tenant. `status`, `push`, `verify` and `test` read any
 `.yaml` file in the folder, whatever its name.
 
-### The versions file
+### The versions files
 
-`.correlations-versions` lists the rules the repository manages: each `global_rule_id` with the SHA-256 of its
-content (ignoring formatting) as last synced, or `deleted` once the rule was deleted. `pull` and `push` write it.
-`status` compares the files with it, and `push` deletes from the tenant the rules it lists that no longer have a file.
+Each instance has its own versions file in the rules folder, `.cortex-sync-internals/.correlations-versions.<instance>`
+(`.prod` when the tenant has no name). It lists every rule Git ever handled in that tenant: each `global_rule_id` with
+the SHA-256 of its content (ignoring formatting) as last pulled or pushed, or `deleted` once the rule was deleted.
+`pull` and `push` write it. `status` compares the files with it, and `push` deletes from the tenant only rules it lists.
 
 ```yaml
 # Generated by cortex-sync. Do not edit.
@@ -317,16 +320,13 @@ okta_mfa_bypass: e4d3c2b1a09f...
 old_rule: deleted
 ```
 
-- A rule is marked `deleted` when `push` deletes it (its file was deleted in Git) or when `pull --update` finds it
-  deleted in the tenant. The mark stays, so a push to another tenant (dev to prod) deletes it there too.
-- Restoring the rule's file clears the mark at the next push (the rule is created again). `pull --update` clears it
-  when the rule is back in the tenant.
-- `pull --init` writes the file from scratch, without marks: rules deleted before are no longer deleted in other
-  tenants.
-- If the file is deleted, push no longer knows which rules the repository manages and deletes nothing until the next
-  pull.
-- When two branches change it and Git reports a conflict, keep the lines from both sides (for the same rule, prefer
-  `deleted` only if its file is gone), or resolve it either way and run `pull --update`.
+- **Commit the folder.** Without the file, push cannot tell a rule deleted in Git from one created in the UI: it warns
+  and deletes nothing.
+- IDs are never removed, not even by `pull --init`. An ID belongs to one rule for good, so give a new rule a new one.
+- A pull from or push to one instance never changes another instance's file.
+- Restoring the file of a rule marked `deleted` makes the next push create it again and clears the mark.
+- A versions file that cannot be read stops `pull`, `status` and `push`. When two branches change it and Git reports a
+  conflict, keep the lines from both sides (one line per rule), then run `pull --update`.
 
 ### How pull keeps files safe
 
@@ -345,17 +345,17 @@ old_rule: deleted
 
 ### How push decides and sends
 
-1. **Before any write**, it loads every rule file (same checks as `pull --update`), reads the versions file and
-   reads every tenant rule. It then asks the tenant to verify every rule it will create or update.
+1. **Before any write**, it loads every rule file (same checks as `pull --update`), reads the versions file of
+   the instance and every tenant rule. It then asks the tenant to verify every rule it will create or update.
 2. **For each rule**, by `global_rule_id`: a file not in the tenant is created; a file that differs is updated
-   (where the rule was last edited is not checked); identical is skipped; in the versions file, with no file, and
-   still in the tenant is deleted. If no file is left for any rule in the versions file, it stops here unless
-   `--allow-delete-all`.
+   (where the rule was last edited is not checked); identical is skipped; a tenant rule with no file is deleted
+   when it is in the versions file, else left alone. If no file is left for any rule in the versions file, it stops
+   here unless `--allow-delete-all`.
 3. Creates and updates are sent with `correlations/insert`, then deletes with `correlations/delete`, `batch_size`
    rules per call and `max_workers` calls at a time. The server matches rules by `global_rule_id`, so a call can be
    sent again safely.
-4. The versions file is written: the hash of every rule file now in the tenant, `deleted` for every rule deleted (or
-   already gone from the tenant). It is not rewritten when nothing changed.
+4. The instance's versions file is written: the hash of every rule file now in the tenant, `deleted` for every listed
+   rule deleted (or already gone from the tenant). It is not rewritten when nothing changed.
 
 ### Retries and batching
 

@@ -62,9 +62,12 @@ In the config file, each tenant is an `[instance:<name>]` section with its own `
 
 - With a single section, you never need `-i`.
 - With two or more, a command without `-i` stops and lists them.
-- Without sections (variables only, as in CI), `-i` only names the tenant in the output.
-- `status` and `new` work on local files only: they take `-c` (for `correlations_dir`) but not `-i`. The `utils`
-  commands take neither.
+- Without sections (variables only, as in CI), `-i` names the tenant; without `-i` it counts as `prod`.
+- The name chooses the tenant's [versions file](commands.md#the-versions-files), so use the same name on your computer
+  and in CI. `pull`, `status` and `push` accept 1 to 64 letters, digits, `_` and `-`; case does not matter, and two
+  sections may not differ only in case.
+- `status` needs no URL or key, but takes `-i` to know which tenant to compare with. `new` takes `-c` (for
+  `correlations_dir`) but not `-i`. The `utils` commands take neither.
 
 **Dev and prod on one machine.** Copy [`examples/local/dev-prod/cortex-sync.ini`](../examples/local/dev-prod/cortex-sync.ini)
 and give each instance its own credentials file (format:
@@ -78,8 +81,11 @@ cortex-sync -i dev correlations pull --update    # rules created or changed in t
 cortex-sync -i prod correlations verify --all    # would prod accept them?
 ```
 
+The branches and pipelines that go with it: [Dev and prod](ci.md#dev-and-prod).
+
 Environment variables win over the config file for every instance, so don't set `CORTEX_SYNC_XSIAM_URL` or the key
-variables locally when you use the config file.
+variables locally when you use the config file: `-i dev` would then read and write another tenant with dev's versions
+file. cortex-sync does not check that a versions file belongs to the URL in use.
 
 ## `.env` file
 

@@ -37,6 +37,7 @@ from cortex_sync.core.config import (
     load_config,
     load_correlations_dir,
     load_dotenv_file,
+    load_instance_name,
     log_level,
     warn_if_readable_by_others,
 )
@@ -97,20 +98,23 @@ _COMMANDS: dict[tuple[str, str], _CommandHelp] = {
     ("correlations", "status"): _CommandHelp(
         usage="[--detailed]",
         summary="Show local changes since the last pull or push",
-        description="Compare the rule files with the last pull or push (.correlations-versions) and\n"
-        "count the rules added, modified and deleted. Needs no tenant settings, makes\n"
-        "no API call and changes nothing.",
+        description="Compare the rule files with the last pull or push of the instance and count\n"
+        "the rules added, modified and deleted. Needs no URL or key, makes no API call\n"
+        "and changes nothing.",
         examples=(
             ("Count local changes", f"{_PROG} correlations status"),
             ("List each changed rule", f"{_PROG} correlations status --detailed"),
+            ("Compare with one instance of several", f"{_PROG} correlations status -i prod"),
         ),
     ),
     ("correlations", "push"): _CommandHelp(
         usage="[--fail-fast] [--allow-delete-all]",
         summary="Upload local changes to the tenant",
         description="Create, update and delete tenant rules so the tenant matches the local\n"
-        "files (local wins). Everything is checked before the first write. Then\n"
-        "records the result in .correlations-versions: commit it with the rule files.",
+        "files (local wins). Deletes only rules pulled from or pushed to this tenant\n"
+        "before; other tenant rules without a file are left alone. Everything is\n"
+        "checked before the first write. Then records the result in the instance's\n"
+        "versions file (.cortex-sync-internals in the rules folder): commit it.",
         examples=(
             ("See what will change", f"{_PROG} correlations status --detailed"),
             ("Upload the changes", f"{_PROG} correlations push"),
@@ -308,6 +312,11 @@ def _rules_dir(args: argparse.Namespace) -> Path:
     return load_correlations_dir(config_file_path(getattr(args, "config_path", None)))
 
 
+def _instance_name(args: argparse.Namespace) -> str | None:
+    """Only the instance name, for commands that make no API call (no URL or key)."""
+    return load_instance_name(config_file_path(getattr(args, "config_path", None)), getattr(args, "instance", None))
+
+
 def _config_check(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     cfg = _load(args)
     print(f"Config file: {cfg.config_path if cfg.config_path is not None else 'none (environment only)'}")
@@ -359,7 +368,7 @@ def _correlations_pull(_parser: argparse.ArgumentParser, args: argparse.Namespac
 
 
 def _correlations_status(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    correlations.status(_rules_dir(args), detailed=args.detailed)
+    correlations.status(_rules_dir(args), _instance_name(args), detailed=args.detailed)
 
 
 def _correlations_push(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> int | None:
@@ -578,7 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     corr_commands = _add_group(groups, "correlations")
     _add_command(corr_commands, "correlations", "pull", _correlations_pull, _pull_flags)
-    _add_command(corr_commands, "correlations", "status", _correlations_status, _status_flags, uses_instance=False)
+    _add_command(corr_commands, "correlations", "status", _correlations_status, _status_flags)
     _add_command(corr_commands, "correlations", "push", _correlations_push, _push_flags)
     _add_command(corr_commands, "correlations", "verify", _correlations_verify, _verify_flags)
     _add_command(corr_commands, "correlations", "test", _correlations_test, _test_flags)
