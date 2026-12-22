@@ -59,7 +59,7 @@ def pull(config: AppConfig, *, init: bool, update: bool) -> None:
     """Retrieve rules from the tenant and write them to local rule files. Never changes the tenant."""
     if init == update:
         raise ValueError("exactly one of init or update must be set")
-    client = CortexClient(config.instance, config.credentials)
+    client = CortexClient(config.instance, config.credentials, timeout=config.sync.request_timeout)
     get_correlations(
         client,
         config.content.correlations_dir,
@@ -375,7 +375,7 @@ def push(config: AppConfig, *, fail_fast: bool = False, allow_delete_all: bool =
     Raises PushAbortedError (exit code 2) when it stops before writing anything.
     """
     logger.info("Attempting to push local correlations to XSIAM")
-    client = CortexClient(config.instance, config.credentials)
+    client = CortexClient(config.instance, config.credentials, timeout=config.sync.request_timeout)
     return update_remote_correlations(
         client,
         config.content.correlations_dir,
@@ -393,7 +393,7 @@ def verify(config: AppConfig, *, verify_all: bool, files: tuple[Path, ...]) -> i
     """
     if verify_all == bool(files):
         raise ValueError("exactly one of verify_all or files must be set")
-    client = CortexClient(config.instance, config.credentials)
+    client = CortexClient(config.instance, config.credentials, timeout=config.sync.request_timeout)
     return verify_rule_files(
         client,
         config.content.correlations_dir,
@@ -413,7 +413,7 @@ def test(
     timeout: float,
 ) -> int:
     """Run a rule's XQL over a time range, without saving anything in the tenant. Return 0 when the query ran."""
-    client = CortexClient(config.instance, config.credentials)
+    client = CortexClient(config.instance, config.credentials, timeout=config.sync.request_timeout)
     return run_rule_query(
         client, file, timeframe, range_text, directory=config.content.correlations_dir, output=output, timeout=timeout
     )

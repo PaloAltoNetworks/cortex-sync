@@ -115,7 +115,7 @@ def test_tenant_from_environment_without_a_config_file(tmp_path: Path, monkeypat
     assert config.instance.xsiam_url == _URL
     assert (config.credentials.api_key_id, config.credentials.auth_mode) == ("42", "standard")
     assert config.content.correlations_dir == (tmp_path / "correlations").resolve()
-    assert (config.sync.batch_size, config.sync.max_workers) == (10, 5)
+    assert (config.sync.batch_size, config.sync.max_workers, config.sync.request_timeout) == (10, 5, 300)
 
 
 def test_instance_option_names_an_environment_tenant(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -244,24 +244,31 @@ def test_named_config_file_wins_over_the_default(
 
 
 def test_every_setting_from_the_config_file(tmp_path: Path) -> None:
-    ini = _prod_ini(tmp_path, "[content]\ncorrelations_dir = rules\n[settings]\nbatch_size = 20\nmax_workers = 3\n")
+    ini = _prod_ini(
+        tmp_path,
+        "[content]\ncorrelations_dir = rules\n[settings]\nbatch_size = 20\nmax_workers = 3\nrequest_timeout = 600\n",
+    )
 
     config = load_config(ini)
 
     assert config.instance.xsiam_url == _INI_URL
     assert (config.credentials.api_key_id, config.credentials.api_key) == ("7", _KEY)
     assert config.content.correlations_dir == (tmp_path / "rules").resolve()
-    assert (config.sync.batch_size, config.sync.max_workers) == (20, 3)
+    assert (config.sync.batch_size, config.sync.max_workers, config.sync.request_timeout) == (20, 3, 600)
 
 
 def test_every_variable_wins_over_the_config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    ini = _prod_ini(tmp_path, "[content]\ncorrelations_dir = rules\n[settings]\nbatch_size = 20\nmax_workers = 3\n")
+    ini = _prod_ini(
+        tmp_path,
+        "[content]\ncorrelations_dir = rules\n[settings]\nbatch_size = 20\nmax_workers = 3\nrequest_timeout = 600\n",
+    )
     _env_tenant(monkeypatch)
     _env_keys(monkeypatch, key_id="99", key=_OTHER_KEY)
     monkeypatch.setenv("CORTEX_SYNC_AUTH_MODE", "advanced")
     monkeypatch.setenv("CORTEX_SYNC_CORRELATIONS_DIR", "other")
     monkeypatch.setenv("CORTEX_SYNC_BATCH_SIZE", "50")
     monkeypatch.setenv("CORTEX_SYNC_MAX_WORKERS", "8")
+    monkeypatch.setenv("CORTEX_SYNC_REQUEST_TIMEOUT", "120")
 
     config = load_config(ini)
 
@@ -269,7 +276,7 @@ def test_every_variable_wins_over_the_config_file(tmp_path: Path, monkeypatch: p
     assert (config.credentials.api_key_id, config.credentials.api_key) == ("99", _OTHER_KEY)
     assert config.credentials.auth_mode == "advanced"
     assert config.content.correlations_dir == (tmp_path / "other").resolve()
-    assert (config.sync.batch_size, config.sync.max_workers) == (50, 8)
+    assert (config.sync.batch_size, config.sync.max_workers, config.sync.request_timeout) == (50, 8, 120)
 
 
 def test_each_key_value_is_taken_separately(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -472,6 +479,9 @@ def test_correlations_dir_in_the_ini_and_the_default_are_next_to_the_ini(
     [
         ("CORTEX_SYNC_BATCH_SIZE", "batch_size", "0", "batch_size from CORTEX_SYNC_BATCH_SIZE: 0 is not between 1"),
         ("CORTEX_SYNC_MAX_WORKERS", "max_workers", "many", "max_workers from CORTEX_SYNC_MAX_WORKERS: 'many' is not"),
+        ("CORTEX_SYNC_REQUEST_TIMEOUT", "request_timeout", "9", "request_timeout from .*: 9 is not between 10"),
+        ("CORTEX_SYNC_REQUEST_TIMEOUT", "request_timeout", "3601", "request_timeout from .*: 3601 is not between 10"),
+        ("CORTEX_SYNC_REQUEST_TIMEOUT", "request_timeout", "5m", "request_timeout from .*: '5m' is not a whole number"),
     ],
 )
 def test_bad_number_in_a_variable_names_it(

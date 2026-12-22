@@ -25,5 +25,8 @@ correlations_dir = ./correlations
 batch_size = 10
 # API calls running at the same time (1-32). Env: CORTEX_SYNC_MAX_WORKERS
 max_workers = 5
+# Seconds to wait for the tenant to answer each API call (10-3600); a call that takes longer is retried.
+# Env: CORTEX_SYNC_REQUEST_TIMEOUT
+request_timeout = 300
 # INFO or DEBUG. Env: LOGGING_LEVEL
 log_level = INFO

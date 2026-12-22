@@ -535,7 +535,7 @@ def test_example_config_loads(tmp_path: Path, instance: str | None) -> None:
     assert config.instance.name == "prod"
     assert config.instance.xsiam_url == "https://prod.example.invalid"
     assert config.content.correlations_dir == tmp_path / "correlations"
-    assert (config.sync.batch_size, config.sync.max_workers) == (10, 5)
+    assert (config.sync.batch_size, config.sync.max_workers, config.sync.request_timeout) == (10, 5, 300)
 
 
 @pytest.mark.parametrize(

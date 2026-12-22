@@ -13,6 +13,7 @@ runs on variables only (see [CI](ci.md)). An INFO line says where each setting c
 | Rules folder | `CORTEX_SYNC_CORRELATIONS_DIR` (relative to the current directory) | `[content] correlations_dir` (relative to the config file) | `correlations` next to the config file, or in the current directory without one |
 | Batch size | `CORTEX_SYNC_BATCH_SIZE` | `[settings] batch_size` | `10` (1-100) |
 | Parallel calls | `CORTEX_SYNC_MAX_WORKERS` | `[settings] max_workers` | `5` (1-32) |
+| Request timeout (seconds) | `CORTEX_SYNC_REQUEST_TIMEOUT` | `[settings] request_timeout` | `300` (10-3600) |
 | Log level | `LOGGING_LEVEL` | `[settings] log_level` | `INFO` (or `DEBUG`) |
 | Config file | `-c/--config`, then `CORTEX_SYNC_CONFIG` (must exist) | | `./cortex-sync.ini` if it exists |
 
@@ -29,6 +30,7 @@ correlations_dir = ./correlations
 [settings]
 batch_size = 10
 max_workers = 5
+request_timeout = 300
 log_level = INFO
 ```
 

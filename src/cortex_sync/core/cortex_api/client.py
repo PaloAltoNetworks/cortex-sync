@@ -23,7 +23,7 @@ from typing import IO, Any
 import requests
 
 from cortex_sync.common.exceptions import ApiError
-from cortex_sync.core.config import Credentials, InstanceConfig
+from cortex_sync.core.config import DEFAULT_REQUEST_TIMEOUT, Credentials, InstanceConfig
 from cortex_sync.core.cortex_api import endpoints
 
 logger = logging.getLogger(__name__)
@@ -35,7 +35,6 @@ _RATE_LIMITED_STATUS = 429
 _MAX_ATTEMPTS = 3
 _BACKOFF_SECONDS = 1.0
 _MAX_RETRY_AFTER_SECONDS = 30.0
-_REQUEST_TIMEOUT_SECONDS = 60
 _FALLBACK_STATUS = frozenset({404, 405})
 # Read-only query that matches no rule; any 2xx answer proves the key works.
 _EMPTY_CORRELATIONS_QUERY: dict[str, Any] = {
@@ -136,11 +135,14 @@ def _xql_error(exc: ApiError) -> str:
 
 
 class CortexClient:
-    """Talks to one tenant's Public API."""
+    """Talks to one tenant's Public API. ``timeout`` is how many seconds to wait for the server to answer each call."""
 
-    def __init__(self, instance: InstanceConfig, credentials: Credentials) -> None:
+    def __init__(
+        self, instance: InstanceConfig, credentials: Credentials, *, timeout: float = DEFAULT_REQUEST_TIMEOUT
+    ) -> None:
         self._instance = instance
         self._credentials = credentials
+        self._timeout = timeout
         # requests.Session is not guaranteed to be thread-safe, so each thread gets its own (created on first use).
         self._session_factory = requests.Session
         self._local = threading.local()
@@ -168,7 +170,7 @@ class CortexClient:
             logger.debug("POST %s (attempt %d/%d)", endpoint, attempt, _MAX_ATTEMPTS)  # never the URL
             headers = build_auth_headers(self._credentials)
             try:
-                response = self._session.post(url, json=body, headers=headers, timeout=_REQUEST_TIMEOUT_SECONDS)
+                response = self._session.post(url, json=body, headers=headers, timeout=self._timeout)
             except requests.ConnectionError as exc:
                 last_error = f"connection error: {type(exc).__name__}"
             except requests.Timeout:
@@ -319,7 +321,7 @@ class CortexClient:
                 f"{self._instance.xsiam_url}{endpoint}",
                 json=body,
                 headers=headers,
-                timeout=_REQUEST_TIMEOUT_SECONDS,
+                timeout=self._timeout,
                 stream=True,
             )
         except requests.RequestException as exc:

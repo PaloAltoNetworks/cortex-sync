@@ -6,7 +6,7 @@
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 import requests
@@ -338,6 +338,64 @@ def test_config_check_prints_key_id_but_never_key(
     assert "API key ID: 42" in captured.out
     assert f"Connection OK ({endpoints.API_KEYS_VALIDATE})" in captured.out
     assert _SECRET not in output
+
+
+# --- request timeout ------------------------------------------------------------------------------------------------
+
+
+class _TimeoutRecorder:
+    """Records the ``timeout`` of each request (in the class, shared by every session the client creates)."""
+
+    timeouts: ClassVar[list[Any]] = []
+
+    def post(self, _url: str, **kwargs: Any) -> requests.Response:  # noqa: ANN401
+        self.timeouts.append(kwargs.get("timeout"))
+        return _response(200, '{"objects": []}')
+
+
+@pytest.mark.parametrize(("given", "expected"), [({}, 300), ({"timeout": 45}, 45)], ids=["default", "given"])
+def test_each_request_uses_the_client_timeout(
+    monkeypatch: pytest.MonkeyPatch, given: dict[str, int], expected: int
+) -> None:
+    monkeypatch.setattr(_TimeoutRecorder, "timeouts", [])
+    monkeypatch.setattr(client.requests, "Session", _TimeoutRecorder)
+    xsiam = CortexClient(InstanceConfig(name="dev", xsiam_url=_API_URL), Credentials("42", _SECRET), **given)
+
+    xsiam.get_correlations_page(0, 100)
+    xsiam.insert_correlations([])
+
+    assert _TimeoutRecorder.timeouts == [expected, expected]
+
+
+def test_request_timeout_setting_reaches_the_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CORTEX_SYNC_XSIAM_URL", _API_URL)
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY_ID", "42")
+    monkeypatch.setenv("CORTEX_SYNC_API_KEY", _SECRET)
+    monkeypatch.setenv("CORTEX_SYNC_REQUEST_TIMEOUT", "900")
+    monkeypatch.setattr(_TimeoutRecorder, "timeouts", [])
+    monkeypatch.setattr(client.requests, "Session", _TimeoutRecorder)
+
+    assert main(["config", "check"]) == 0
+    assert _TimeoutRecorder.timeouts == [900]
+
+
+def test_timed_out_read_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    outcomes: list[Any] = [requests.Timeout(), _response(200, '{"objects": []}')]
+
+    class _Flaky:
+        def post(self, _url: str, **_kwargs: Any) -> requests.Response:  # noqa: ANN401
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    monkeypatch.setattr(client.requests, "Session", _Flaky)
+    monkeypatch.setattr(client.time, "sleep", lambda _seconds: None)
+    xsiam = CortexClient(InstanceConfig(name="dev", xsiam_url=_API_URL), Credentials("42", _SECRET), timeout=10)
+
+    assert xsiam.get_correlations_page(0, 100) == []
+    assert outcomes == []
 
 
 # --- correlations/verify --------------------------------------------------------------------------------------------

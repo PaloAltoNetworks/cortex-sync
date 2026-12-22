@@ -42,15 +42,19 @@ ENV_AUTH_MODE = "CORTEX_SYNC_AUTH_MODE"
 ENV_CORRELATIONS_DIR = "CORTEX_SYNC_CORRELATIONS_DIR"
 ENV_BATCH_SIZE = "CORTEX_SYNC_BATCH_SIZE"
 ENV_MAX_WORKERS = "CORTEX_SYNC_MAX_WORKERS"
+ENV_REQUEST_TIMEOUT = "CORTEX_SYNC_REQUEST_TIMEOUT"
 ENV_LOG_LEVEL = "LOGGING_LEVEL"
 
-# [settings]: rules per write call, API calls running at the same time, and the log level.
+# [settings]: rules per write call, API calls running at the same time, seconds to wait for each API call, and the
+# log level.
 SETTINGS_SECTION = "settings"
 DEFAULT_BATCH_SIZE = 10
 DEFAULT_MAX_WORKERS = 5
+DEFAULT_REQUEST_TIMEOUT = 300
 DEFAULT_LOG_LEVEL = "INFO"
 BATCH_SIZE_RANGE = (1, 100)
 MAX_WORKERS_RANGE = (1, 32)
+REQUEST_TIMEOUT_RANGE = (10, 3600)
 
 AUTH_MODES = ("standard", "advanced")
 _API_KEY_LENGTH = 128  # every XSIAM API key has exactly this many characters
@@ -85,10 +89,12 @@ class ContentConfig:
 @dataclass(frozen=True)
 class SyncConfig:
     """``batch_size``: rules per write call (push). ``max_workers``: API calls running at the same time
-    (pull reads pages in parallel, push and verify send batches in parallel)."""
+    (pull reads pages in parallel, push and verify send batches in parallel). ``request_timeout``: seconds to wait for
+    the server to answer one API call before it counts as timed out (and is retried)."""
 
     batch_size: int
     max_workers: int
+    request_timeout: int = DEFAULT_REQUEST_TIMEOUT
 
 
 @dataclass(frozen=True)
@@ -165,6 +171,9 @@ def load_config(path: Path | None, instance_name: str | None = None) -> AppConfi
         sync=SyncConfig(
             batch_size=_load_int(parser, path, ENV_BATCH_SIZE, "batch_size", DEFAULT_BATCH_SIZE, BATCH_SIZE_RANGE),
             max_workers=_load_int(parser, path, ENV_MAX_WORKERS, "max_workers", DEFAULT_MAX_WORKERS, MAX_WORKERS_RANGE),
+            request_timeout=_load_int(
+                parser, path, ENV_REQUEST_TIMEOUT, "request_timeout", DEFAULT_REQUEST_TIMEOUT, REQUEST_TIMEOUT_RANGE
+            ),
         ),
     )
 

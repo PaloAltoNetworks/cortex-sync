@@ -318,7 +318,8 @@ def _config_check(_parser: argparse.ArgumentParser, args: argparse.Namespace) ->
     print(f"API key ID: {cfg.credentials.api_key_id}")
     print(f"Correlations dir: {cfg.content.correlations_dir}")
     try:
-        endpoint = CortexClient(cfg.instance, cfg.credentials).check_connection()
+        client = CortexClient(cfg.instance, cfg.credentials, timeout=cfg.sync.request_timeout)
+        endpoint = client.check_connection()
     except ApiError as exc:
         if exc.status_code == 401:
             _diagnose_auth_mode(cfg, exc)
@@ -334,7 +335,8 @@ def _diagnose_auth_mode(cfg: AppConfig, original: ApiError) -> None:
     """
     other = "advanced" if cfg.credentials.auth_mode == "standard" else "standard"
     try:
-        CortexClient(cfg.instance, replace(cfg.credentials, auth_mode=other)).check_connection()
+        credentials = replace(cfg.credentials, auth_mode=other)
+        CortexClient(cfg.instance, credentials, timeout=cfg.sync.request_timeout).check_connection()
     except ApiError:
         raise ApiError(
             f"{original.args[0]}. The key was also rejected in {other} mode, so the key ID or the key is wrong, or "

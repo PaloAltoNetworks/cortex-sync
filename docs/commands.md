@@ -361,6 +361,8 @@ old_rule: deleted
 
 - HTTP 429 (rate limited), 502/503/504, timeouts and connection errors are retried (3 attempts). A 429 waits for the
   server's `Retry-After`, up to 30 seconds. Other errors, for example a rule the server rejects, are not retried.
+- Each call waits up to `request_timeout` seconds (default 300) for the tenant to answer. On a slow tenant, raise it,
+  or lower `batch_size` and `max_workers` so each call has less to do (see [Configuration](configuration.md)).
 - A push call that fails after retries fails every rule in its batch, and the other batches go on.
 - `verify` sends 10 rules per call at most (the server's limit), several calls at a time. A call that fails after
   retries marks its rules as `error`. A wrong key, a missing permission or a tenant without the API stops the
