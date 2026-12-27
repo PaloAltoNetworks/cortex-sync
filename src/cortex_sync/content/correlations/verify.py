@@ -71,6 +71,9 @@ def verify_rule_files(
 ) -> int:
     """Verify ``files``, or every rule file in ``directory`` when ``files`` is empty. Return the exit code (0 or 1)."""
     paths = _select(directory, files)
+    if not paths:
+        logger.info("No rule files (*.yaml) found in %s; no changes to verify", directory)
+        return 0
     items = [_load(path, directory) for path in paths]
     _check_duplicates(items)
     to_send = [item for item in items if item.content is not None]
@@ -98,10 +101,7 @@ def _select(directory: Path, files: Sequence[Path]) -> list[Path]:
     A bare file name that is not in the current folder is taken from the rules folder (``find_rule_file``).
     """
     if not files:
-        found = yaml_files(directory)
-        if not found:
-            raise ContentError(f"No rule files (*.yaml) found in {directory}; check correlations_dir in [content]")
-        return found
+        return yaml_files(directory)
     seen: set[Path] = set()
     unique = []
     for given in files:

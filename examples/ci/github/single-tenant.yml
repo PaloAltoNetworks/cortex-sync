@@ -68,6 +68,7 @@ jobs:
       - name: Commit the versions file
         if: ${{ !cancelled() }}  # also after a partial failure: some rules were pushed
         run: |
+          mkdir -p correlations  # git has no empty folders: it is gone when there are no files
           git add correlations
           if ! git diff --cached --quiet; then
             git config user.name "github-actions[bot]"

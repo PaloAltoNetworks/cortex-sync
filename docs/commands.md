@@ -163,7 +163,8 @@ checks a rule exactly as `insert` would: allowed fields, the `global_rule_id`, t
 rule already uses the name. It uses `/public_api/v1/correlations/verify/`, which needs XSIAM 6.1.0 or later with the
 correlations Public API enabled; otherwise it stops with a clear message.
 
-- `-a`/`--all` checks every rule file in `correlations_dir`.
+- `-a`/`--all` checks every rule file in `correlations_dir`. With no rule files (for example after deleting every
+  rule) it logs that there is nothing to verify and exits `0`.
 - `-f FILE` checks only the files named (repeat it for more), which suits CI jobs that check only the files changed
   in a merge request. A bare file name (no folder, e.g. `-f okta_mfa.yaml`) is used from the current folder when it
   is there, else from `correlations_dir`. A path with a folder is used as given.

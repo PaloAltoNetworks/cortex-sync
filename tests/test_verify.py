@@ -114,9 +114,16 @@ def test_files_outside_the_rules_folder_are_allowed(tmp_path: Path) -> None:
     assert tenant.sent_ids == ["x"]
 
 
-def test_all_on_an_empty_folder_is_an_error(tmp_path: Path) -> None:
-    with pytest.raises(ContentError, match=r"No rule files \(\*\.yaml\) found"):
-        _run(FakeTenant(), tmp_path)
+@pytest.mark.parametrize("folder", [".", "missing"])
+def test_all_with_no_rule_files_succeeds_without_a_call(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, folder: str
+) -> None:
+    caplog.set_level(logging.INFO)
+    tenant = FakeTenant()
+
+    assert _run(tenant, tmp_path / folder) == 0
+    assert tenant.calls == []
+    assert "no changes to verify" in caplog.text
 
 
 def test_server_fields_are_not_sent(tmp_path: Path) -> None:

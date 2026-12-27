@@ -63,6 +63,7 @@ pipelines:
               code=0
               cortex-sync -i dev correlations push || code=$?
               # Commit the versions file, also after a partial failure: some rules were pushed.
+              mkdir -p correlations  # git has no empty folders: it is gone when there are no files
               git add correlations
               if ! git diff --cached --quiet; then
                 git config user.name "cortex-sync"
@@ -86,6 +87,7 @@ pipelines:
               code=0
               cortex-sync -i prod correlations push || code=$?
               # Commit the versions file, also after a partial failure: some rules were pushed.
+              mkdir -p correlations  # git has no empty folders: it is gone when there are no files
               git add correlations
               if ! git diff --cached --quiet; then
                 git config user.name "cortex-sync"

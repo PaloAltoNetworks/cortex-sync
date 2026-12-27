@@ -208,7 +208,8 @@ def test_github_gives_each_secret_only_to_the_steps_that_need_it(path: Path) -> 
         assert "env" not in job
         for step in job["steps"]:
             if "secrets." in json.dumps(step):
-                command = str(step.get("run", "")).split()[0]
+                lines = str(step.get("run", "")).splitlines()
+                command = next(line for line in lines if not line.startswith("mkdir ")).split()[0]
                 assert set(step["env"]) == {"cortex-sync": _TENANT_VARIABLES, "git": {"GIT_PUSH_TOKEN"}}[command]
 
 
