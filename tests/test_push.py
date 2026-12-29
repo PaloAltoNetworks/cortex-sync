@@ -16,19 +16,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
-from cortex_sync.common.exceptions import PushAbortedError
-from cortex_sync.content.correlations import push as push_module
-from cortex_sync.content.correlations.commands import get_correlations, status
-from cortex_sync.content.correlations.files import (
-    DELETED,
+from correlation_rules import (
+    get_correlations,
     load_versions,
     rule_file_names,
     rule_hash,
+    status,
     to_yaml,
+    update_remote_correlations,
     versions_path,
 )
-from cortex_sync.content.correlations.push import update_remote_correlations
+
+from cortex_sync.common.exceptions import PushAbortedError
+from cortex_sync.content.engine import push as push_module
+from cortex_sync.content.engine.files import DELETED
 from cortex_sync.core.cortex_api.client import VerifyResult
 
 type Rule = dict[str, Any]

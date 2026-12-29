@@ -14,24 +14,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from correlation_rules import get_correlations as _get_correlations
+from correlation_rules import load_local_rules, rule_file_names, rule_hash, status, to_yaml, versions_path
+from correlation_rules import load_versions as _load_versions
 
 from cortex_sync.__main__ import main
 from cortex_sync.common.exceptions import ApiError, ContentError
-from cortex_sync.content.correlations import commands
-from cortex_sync.content.correlations.commands import get_correlations as _get_correlations
-from cortex_sync.content.correlations.files import (
-    DELETED,
-    INTERNALS_DIR,
-    load_local_rules,
-    parse_rule_text,
-    rule_file_names,
-    rule_hash,
-    snake_case,
-    to_yaml,
-    versions_path,
-)
-from cortex_sync.content.correlations.files import load_versions as _load_versions
 from cortex_sync.content.correlations.remote import PAGE_SIZE, get_remote_correlations
+from cortex_sync.content.engine import pull as pull_module
+from cortex_sync.content.engine.files import DELETED, INTERNALS_DIR, snake_case
+from cortex_sync.content.engine.files import parse_item_text as parse_rule_text
 from cortex_sync.core.cortex_api import client as client_module
 from cortex_sync.core.cortex_api import endpoints
 
@@ -329,7 +321,7 @@ def test_init_write_failure_leaves_folder_untouched(tmp_path: Path, monkeypatch:
     (directory / "old.yaml").write_text(to_yaml(_rule("old")), encoding="utf-8")
     before = _snapshot(directory)
     calls = {"n": 0}
-    real_write = commands.write_text_atomic
+    real_write = pull_module.write_text_atomic
 
     def failing_write(path: Path, text: str) -> None:
         calls["n"] += 1
@@ -337,7 +329,7 @@ def test_init_write_failure_leaves_folder_untouched(tmp_path: Path, monkeypatch:
             raise OSError(28, "No space left on device")
         real_write(path, text)
 
-    monkeypatch.setattr(commands, "write_text_atomic", failing_write)
+    monkeypatch.setattr(pull_module, "write_text_atomic", failing_write)
 
     with pytest.raises(ContentError, match="No space left"):
         get_correlations(FakeTenant([_rule("a"), _rule("b"), _rule("c")]), directory, init=True)
@@ -492,7 +484,7 @@ def test_update_after_a_delete_in_the_tenant_leaves_status_clean(
     get_correlations(FakeTenant([_rule("keep")]), directory, init=False)
     capsys.readouterr()
 
-    commands.status(directory, "dev")
+    status(directory, "dev")
 
     assert capsys.readouterr().out == "Added: 0, Modified: 0, Deleted: 0\n"
 
@@ -688,7 +680,7 @@ def test_update_write_failure_removes_no_file(tmp_path: Path, monkeypatch: pytes
     def failing_write(_path: Path, _text: str) -> None:
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(commands, "write_text_atomic", failing_write)
+    monkeypatch.setattr(pull_module, "write_text_atomic", failing_write)
 
     with pytest.raises(ContentError, match="No space left"):
         get_correlations(FakeTenant([_rule("a", name="New")]), directory, init=False)

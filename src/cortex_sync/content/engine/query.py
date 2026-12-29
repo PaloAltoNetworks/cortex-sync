@@ -1,9 +1,9 @@
 # Copyright 2026 Palo Alto Networks, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``correlations test``: run one rule file's XQL over a time range, without saving anything in the tenant.
+"""``test``: run one file's XQL over a time range, without saving anything in the tenant.
 
-1. Load the file (no API call) and check it has an ``xql_query``.
+1. Load the file (no API call) and check it has a query.
 2. Start the query over the time range in read-only mode (the tenant rejects a query that would save results), then
    poll until it ends or ``timeout`` passes.
 3. Without an output file: print the hit count (exact up to 1000) and the first 50 rows. With one: write every row
@@ -24,11 +24,12 @@ from pathlib import Path
 from typing import Any
 
 from cortex_sync.common.exceptions import ContentError, CortexSyncError
-from cortex_sync.content.correlations.files import (
+from cortex_sync.content.engine.content_type import ContentType
+from cortex_sync.content.engine.files import (
     current_umask,
-    find_rule_file,
+    find_item_file,
     not_found_hint,
-    read_rule_file,
+    read_item_file,
     shown_path,
 )
 from cortex_sync.core.cortex_api.client import CortexClient
@@ -43,7 +44,8 @@ _MAX_COLUMNS = 8
 _MAX_CELL = 40
 
 
-def run_rule_query(
+def run_file_query(
+    ct: ContentType,
     client: CortexClient,
     file: Path,
     timeframe: Mapping[str, int],
@@ -55,19 +57,18 @@ def run_rule_query(
 ) -> int:
     """Run the XQL of ``file`` over ``timeframe`` (the API's ``from``/``to`` or ``relativeTime``, in milliseconds).
 
-    A bare file name that is not in the current folder is taken from ``directory`` (the rules folder; the CLI passes
-    ``correlations_dir``).
+    A bare file name that is not in the current folder is taken from ``directory`` (the type's folder).
     ``range_text`` describes the range for the user. Return the exit code (0).
     """
-    given, file = file, find_rule_file(file, directory)
+    given, file = file, find_item_file(file, directory)
     if not file.exists():
-        raise ContentError(f"Rule file not found: {given}{not_found_hint(given, directory)}")
-    rule = read_rule_file(file)
-    query = rule.content.get("xql_query")
+        raise ContentError(f"{ct.noun.capitalize()} file not found: {given}{not_found_hint(given, directory)}")
+    item = read_item_file(ct, file)
+    query = item.content.get(ct.xql_field)
     if not isinstance(query, str) or not query.strip():
-        raise ContentError(f"{shown_path(file)} has no xql_query")
+        raise ContentError(f"{shown_path(file)} has no {ct.xql_field}")
 
-    print(f"Rule: {rule.global_rule_id} ({shown_path(file)})")
+    print(f"{ct.noun.capitalize()}: {item.key} ({shown_path(file)})")
     print(f"Range: {range_text}")
     query_id = client.start_xql_query(query, timeframe)
     logger.info("Query started; waiting up to %ds for results", timeout)

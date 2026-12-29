@@ -15,11 +15,10 @@ from typing import Any
 
 import pytest
 import requests
+from correlation_rules import to_yaml, verify_rule_files
 
 from cortex_sync.__main__ import main
 from cortex_sync.common.exceptions import ApiError
-from cortex_sync.content.correlations.files import to_yaml
-from cortex_sync.content.correlations.verify import verify_rule_files
 from cortex_sync.core.cortex_api import client as client_module
 from cortex_sync.core.cortex_api import endpoints
 from cortex_sync.core.cortex_api.client import VerifyResult

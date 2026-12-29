@@ -14,12 +14,11 @@ from typing import Any
 
 import pytest
 import requests
+from correlation_rules import run_rule_query, to_yaml
 
 from cortex_sync.__main__ import main
 from cortex_sync.common.exceptions import ApiError, ContentError, CortexSyncError
-from cortex_sync.content.correlations import query as query_module
-from cortex_sync.content.correlations.files import to_yaml
-from cortex_sync.content.correlations.query import run_rule_query
+from cortex_sync.content.engine import query as query_module
 from cortex_sync.core.config import Credentials, InstanceConfig
 from cortex_sync.core.cortex_api import client as client_module
 from cortex_sync.core.cortex_api import endpoints

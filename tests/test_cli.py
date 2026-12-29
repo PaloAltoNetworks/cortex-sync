@@ -8,17 +8,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from correlation_rules import is_valid_global_rule_id, rule_hash, to_yaml, versions_path
 
 from cortex_sync.__main__ import main
 from cortex_sync.content.correlations import commands as correlations
-from cortex_sync.content.correlations.files import (
-    is_valid_global_rule_id,
-    parse_rule_text,
-    rule_hash,
-    to_yaml,
-    versions_path,
-    write_versions,
-)
+from cortex_sync.content.engine.files import parse_item_text as parse_rule_text
+from cortex_sync.content.engine.files import write_versions
 from cortex_sync.core.config import AppConfig, load_config
 
 type Runner = Callable[[list[str]], tuple[int, str]]

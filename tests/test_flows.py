@@ -19,15 +19,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from correlation_rules import load_versions, rule_file_names, to_yaml
 
 from cortex_sync.__main__ import main
-from cortex_sync.content.correlations.files import (
-    DELETED,
-    load_versions,
-    parse_rule_text,
-    rule_file_names,
-    to_yaml,
-)
+from cortex_sync.content.engine.files import DELETED
+from cortex_sync.content.engine.files import parse_item_text as parse_rule_text
 from cortex_sync.core.cortex_api import client as client_module
 
 type Rule = dict[str, Any]

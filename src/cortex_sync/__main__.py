@@ -29,7 +29,7 @@ from cortex_sync import __version__
 from cortex_sync.common.exceptions import ApiError, ConfigError, CortexSyncError, PushAbortedError
 from cortex_sync.common.logging_setup import setup_logging
 from cortex_sync.content.correlations import commands as correlations
-from cortex_sync.content.correlations.query import DEFAULT_TIMEOUT_SECONDS
+from cortex_sync.content.engine.query import DEFAULT_TIMEOUT_SECONDS
 from cortex_sync.core.config import (
     ENV_AUTH_MODE,
     AppConfig,

@@ -10,10 +10,10 @@ from functools import partial
 from typing import Any, Protocol
 
 from cortex_sync.common.exceptions import ContentError
-from cortex_sync.content.correlations.files import GLOBAL_RULE_ID
 
 logger = logging.getLogger(__name__)
 
+GLOBAL_RULE_ID = "global_rule_id"
 PAGE_SIZE = 100  # the server's maximum for one correlations/get call
 # Stops a server that never returns a short page from looping forever (1,000,000 rules).
 MAX_PAGES = 10_000
