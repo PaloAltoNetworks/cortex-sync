@@ -17,7 +17,7 @@ import pytest
 import requests
 
 from cortex_sync.__main__ import main
-from cortex_sync.common.exceptions import ApiError, ContentError
+from cortex_sync.common.exceptions import ApiError
 from cortex_sync.content.correlations.files import to_yaml
 from cortex_sync.content.correlations.verify import verify_rule_files
 from cortex_sync.core.cortex_api import client as client_module
